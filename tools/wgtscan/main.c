@@ -96,6 +96,32 @@ static void print_flags(FILE *o, uint32_t flags)
     fputc(']', o);
 }
 
+/* Prints the architecture table of a universal Mach-O as "slices":[...].
+ * Stops at the first unreadable entry and names it in "slices_error". */
+static void print_fat_slices(FILE *o, const wgt_reader *rd, uint32_t count)
+{
+    uint32_t i;
+
+    fputs(",\"slices\":[", o);
+    for (i = 0; i < count; i++) {
+        wgt_fat_slice sl;
+        wgt_status st = wgt_fat_slice_get(rd, i, &sl);
+        if (WGT_FAILED(st)) {
+            fprintf(o, "],\"slices_error\":\"%s\"", wgt_status_name(st));
+            return;
+        }
+        fprintf(o, "%s{\"arch\":\"%s\",\"machine\":\"%s\",\"machine_id\":%lu,"
+                   "\"cpusubtype\":%lu,\"offset\":%llu,\"size\":%llu",
+                i ? "," : "", wgt_macho_arch_name(sl.cputype, sl.cpusubtype),
+                wgt_machine_name(WGT_FMT_MACHO_FAT, sl.cputype),
+                (unsigned long)sl.cputype, (unsigned long)sl.cpusubtype,
+                (unsigned long long)sl.offset, (unsigned long long)sl.size);
+        print_flags(o, sl.flags);
+        fputc('}', o);
+    }
+    fputc(']', o);
+}
+
 static void print_error(scan *s, const char *path, wgt_status st)
 {
     s->errors++;
@@ -125,13 +151,15 @@ static void on_entry(void *ctx, const char *path, const walk_entry *e)
     }
     size = wgt_file_reader(f)->size;
     st = wgt_detect(wgt_file_reader(f), &r);
-    wgt_file_close(f);
     if (WGT_FAILED(st)) {
+        wgt_file_close(f);
         print_error(s, path, st);
         return;
     }
-    if (r.format == WGT_FMT_UNKNOWN && !s->all)
+    if (r.format == WGT_FMT_UNKNOWN && !s->all) {
+        wgt_file_close(f);
         return;
+    }
     if (r.format != WGT_FMT_UNKNOWN)
         s->matched++;
 
@@ -149,6 +177,9 @@ static void on_entry(void *ctx, const char *path, const walk_entry *e)
     if (r.format != WGT_FMT_UNKNOWN && r.format != WGT_FMT_SCRIPT && r.format != WGT_FMT_MZ)
         printf(",\"subtype\":%lu", (unsigned long)r.subtype);
     print_flags(stdout, r.flags);
+    if (r.format == WGT_FMT_MACHO_FAT)
+        print_fat_slices(stdout, wgt_file_reader(f), r.subtype);
+    wgt_file_close(f);
     if (e->has_mode)
         printf(",\"exec_perm\":%s", (e->mode & 0111u) ? "true" : "false");
     if (r.format == WGT_FMT_SCRIPT) {

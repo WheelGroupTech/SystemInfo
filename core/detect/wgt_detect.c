@@ -177,6 +177,60 @@ static void detect_cafebabe(wgt_span h, uint64_t size, uint32_t magic,
     }
 }
 
+#define FAT_ARCH_SIZE   20u /* fat_arch: cputype, cpusubtype, offset, size, align */
+#define FAT_ARCH64_SIZE 32u /* fat_arch_64: 64-bit offset and size, plus reserved */
+
+wgt_status wgt_fat_slice_get(const wgt_reader *r, uint32_t index, wgt_fat_slice *out)
+{
+    uint8_t buf[8 + FAT_ARCH64_SIZE];
+    uint32_t magic, n, v32;
+    uint64_t entry;
+    size_t got, arch_size;
+    wgt_span h, e;
+    wgt_status st;
+
+    if (out == NULL)
+        return WGT_E_INVALID_ARG;
+    wgt_memset(out, 0, sizeof *out);
+    if (r == NULL)
+        return WGT_E_INVALID_ARG;
+
+    st = wgt_reader_read(r, 0, buf, 8, &got);
+    if (WGT_FAILED(st))
+        return st;
+    h = wgt_span_make(buf, got);
+    /* Same test as detect_cafebabe, so every slice it counts can be read here. */
+    if (!wgt_rd_be32(h, 0, &magic) || !wgt_rd_be32(h, 4, &n) ||
+        (magic != 0xCAFEBABEu && magic != 0xCAFEBABFu) || n < 1 || n >= 45)
+        return WGT_E_INVALID_ARG;
+    if (index >= n)
+        return WGT_E_INVALID_ARG;
+
+    arch_size = magic == 0xCAFEBABFu ? FAT_ARCH64_SIZE : FAT_ARCH_SIZE;
+    entry = 8u + (uint64_t)index * arch_size; /* index < 45: no overflow */
+    st = wgt_reader_read(r, entry, buf, arch_size, &got);
+    if (WGT_FAILED(st))
+        return st;
+    if (got < arch_size)
+        return WGT_E_TRUNCATED;
+    e = wgt_span_make(buf, got);
+
+    (void)wgt_rd_be32(e, 0, &out->cputype);
+    (void)wgt_rd_be32(e, 4, &out->cpusubtype);
+    if (arch_size == FAT_ARCH64_SIZE) {
+        (void)wgt_rd_be64(e, 8, &out->offset);
+        (void)wgt_rd_be64(e, 16, &out->size);
+    } else {
+        (void)wgt_rd_be32(e, 8, &v32);
+        out->offset = v32;
+        (void)wgt_rd_be32(e, 12, &v32);
+        out->size = v32;
+    }
+    if (!wgt_range_ok(out->offset, out->size, r->size))
+        out->flags |= WGT_DF_TRUNCATED;
+    return WGT_OK;
+}
+
 /* ---- Scripts and WebAssembly ------------------------------------------- */
 
 static void detect_script(wgt_span h, wgt_detect_result *out)
@@ -350,6 +404,39 @@ const char *wgt_machine_name(wgt_format f, uint32_t machine)
     case WGT_FMT_MACHO_FAT: return macho_machine(machine);
     default:               return "unknown";
     }
+}
+
+const char *wgt_macho_arch_name(uint32_t cputype, uint32_t cpusubtype)
+{
+    uint32_t sub = cpusubtype & 0x00FFFFFFu; /* drop CPU_SUBTYPE_MASK capability bits */
+
+    switch (cputype) {
+    case 7u: /* CPU_TYPE_X86: lipo says i386 where wgt_machine_name says x86 */
+        return "i386";
+    case 0x01000007u: /* CPU_TYPE_X86_64 */
+        if (sub == 8u)
+            return "x86_64h";
+        break;
+    case 0x0100000Cu: /* CPU_TYPE_ARM64 */
+        if (sub == 2u)
+            return "arm64e";
+        break;
+    case 12u: /* CPU_TYPE_ARM */
+        switch (sub) {
+        case 6u:  return "armv6";
+        case 9u:  return "armv7";
+        case 11u: return "armv7s";
+        case 12u: return "armv7k";
+        case 14u: return "armv6m";
+        case 15u: return "armv7m";
+        case 16u: return "armv7em";
+        default:  break;
+        }
+        break;
+    default:
+        break;
+    }
+    return macho_machine(cputype);
 }
 
 const char *wgt_detect_kind(const wgt_detect_result *r)

@@ -91,9 +91,16 @@ executable:
 ```json
 {"path":"C:\\Windows\\System32\\kernel32.dll","size":862016,"format":"pe","kind":"dll","bits":64,"endian":"le","machine":"x64","machine_id":34404,"subtype":3,"flags":["dll"]}
 {"path":"/usr/bin/ldd","size":5383,"format":"script","kind":"script","exec_perm":true,"interp":"/bin/bash"}
+{"path":"/bin/cat","size":118992,"format":"macho-fat","kind":"universal","endian":"be","machine":"x86_64","machine_id":16777223,"subtype":2,"slices":[{"arch":"x86_64","machine":"x86_64","machine_id":16777223,"cpusubtype":3,"offset":16384,"size":32832},{"arch":"arm64e","machine":"arm64","machine_id":16777228,"cpusubtype":2147483650,"offset":65536,"size":53456}],"exec_perm":true}
 ```
 
 - `-a` also reports unrecognised files; `-x` stays on one filesystem (Unix).
+- Universal (fat) Mach-O files list every architecture in `slices`, in file
+  order, with `arch` named as `lipo -archs` names it (`arm64e`, `x86_64h`,
+  `i386`, ...). The top-level `machine` is the first slice and `subtype` is
+  the slice count. A slice that runs past the end of the file has
+  `"flags":["truncated"]`; an unreadable table entry ends the list and sets
+  `slices_error`.
 - Symbolic links, junctions, and reparse points are not followed inside a
   walk; a symlink named on the command line is resolved.
 - Paths that are not valid UTF-8 are written with U+FFFD plus an exact

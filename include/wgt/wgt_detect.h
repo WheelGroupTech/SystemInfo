@@ -42,7 +42,8 @@ typedef struct wgt_detect_result {
     wgt_format format;
     wgt_endian endian;
     uint8_t bits;     /* 32 or 64; 0 when not applicable or unknown */
-    uint32_t machine; /* PE Machine, ELF e_machine, Mach-O cputype (fat: first slice) */
+    uint32_t machine; /* PE Machine, ELF e_machine, Mach-O cputype (fat: first slice;
+                         wgt_fat_slice_get() reads every slice) */
     uint32_t subtype; /* PE Subsystem, ELF e_type, Mach-O filetype, fat nfat_arch,
                          Java major version, Wasm version */
     uint32_t flags;   /* WGT_DF_* */
@@ -59,10 +60,34 @@ wgt_status wgt_detect(const wgt_reader *r, wgt_detect_result *out);
 /* Convenience wrapper over a memory buffer. */
 wgt_status wgt_detect_span(wgt_span data, wgt_detect_result *out);
 
+/* One architecture slice of a universal (fat) Mach-O. */
+typedef struct wgt_fat_slice {
+    uint32_t cputype;    /* Mach-O cputype; name it with wgt_macho_arch_name() */
+    uint32_t cpusubtype; /* as stored, including the capability bits (top byte) */
+    uint64_t offset;     /* start of the slice in the file */
+    uint64_t size;       /* length of the slice */
+    uint32_t flags;      /* WGT_DF_TRUNCATED: the slice extends past the end of the file */
+} wgt_fat_slice;
+
+/*
+ * Reads entry `index` of a universal Mach-O's architecture table (fat or
+ * fat64 header). Use it after wgt_detect reports WGT_FMT_MACHO_FAT; index
+ * runs from 0 to result.subtype - 1. Reads at most 40 bytes.
+ * Fails with WGT_E_INVALID_ARG when the data is not a universal header or
+ * index is out of range, and WGT_E_TRUNCATED when the entry is cut off.
+ */
+wgt_status wgt_fat_slice_get(const wgt_reader *r, uint32_t index, wgt_fat_slice *out);
+
 /* Stable lowercase names, never NULL. */
 const char *wgt_format_name(wgt_format f);
 const char *wgt_machine_name(wgt_format f, uint32_t machine); /* "unknown" if unmapped */
 const char *wgt_detect_kind(const wgt_detect_result *r);        /* "exe", "dll", "shared", ... */
+
+/*
+ * Mach-O architecture name as lipo(1) shows it: "arm64e", "x86_64h",
+ * "armv7s", "i386", ...; otherwise the same name as wgt_machine_name().
+ */
+const char *wgt_macho_arch_name(uint32_t cputype, uint32_t cpusubtype);
 
 WGT_END_DECLS
 

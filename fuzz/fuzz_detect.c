@@ -23,5 +23,21 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
         WGT_FUZZ_TRAP();
     (void)wgt_detect_kind(&r);
     (void)wgt_machine_name(r.format, r.machine);
+
+    /* Every slice detection counted must be readable or cut off, and no more. */
+    if (r.format == WGT_FMT_MACHO_FAT) {
+        wgt_mem_reader m;
+        wgt_fat_slice sl;
+        uint32_t k;
+        wgt_mem_reader_init(&m, wgt_span_make(data, size));
+        for (k = 0; k < r.subtype; k++) {
+            wgt_status st = wgt_fat_slice_get(&m.reader, k, &sl);
+            if (st != WGT_OK && st != WGT_E_TRUNCATED)
+                WGT_FUZZ_TRAP();
+            (void)wgt_macho_arch_name(sl.cputype, sl.cpusubtype);
+        }
+        if (wgt_fat_slice_get(&m.reader, r.subtype, &sl) != WGT_E_INVALID_ARG)
+            WGT_FUZZ_TRAP();
+    }
     return 0;
 }
