@@ -11,8 +11,8 @@
     {
       "name": "msvc",
       "inherits": "base",
-      "displayName": "MSVC (Visual Studio 2022, x64)",
-      "generator": "Visual Studio 17 2022",
+      "displayName": "MSVC (newest installed Visual Studio, x64)",
+      "description": "No generator is named, so CMake picks the newest Visual Studio it supports.",
       "architecture": "x64",
       "condition": { "type": "equals", "lhs": "${hostSystemName}", "rhs": "Windows" }
     },

@@ -61,7 +61,7 @@ Requires CMake 3.22+ and a C11 compiler. Presets:
 
 | Preset  | Toolchain                              | Hosts               |
 |---------|----------------------------------------|---------------------|
-| `msvc`  | Visual Studio 2022, x64                | Windows             |
+| `msvc`  | Newest installed Visual Studio, x64    | Windows             |
 | `clang` | Clang + Ninja, Debug                   | all                 |
 | `gcc`   | GCC + Ninja, Debug                     | Linux, BSD, Solaris |
 | `asan`  | Clang + AddressSanitizer/UBSan         | all                 |
