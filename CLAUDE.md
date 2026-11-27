@@ -31,3 +31,11 @@ repo root:
     wsl -e sh -c 'gcc -std=c11 -Wall -Wextra -Wpedantic -Wconversion -Werror \
       -Iinclude -Ipal/include -fsanitize=address,undefined -o /tmp/wgt_tests \
       tests/*.c core/*.c core/*/*.c && /tmp/wgt_tests'
+
+macOS check on the Intel Mac mini (git remote `mac`, over SSH): commit first,
+then run `./scripts/mac-build.ps1` (presets `clang` and `asan` by default;
+`-Preset clang` for one). It builds HEAD in `build/pc-worktree` on the Mac and
+never touches the Mac's own checkout. One `access` error for `/usr/bin/sudo`
+is expected. `git push mac main` also works: the Mac repo has
+`receive.denyCurrentBranch updateInstead`, so it is refused if the Mac has
+uncommitted changes.

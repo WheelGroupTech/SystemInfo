@@ -28,6 +28,7 @@ pal/                      Platform abstraction layers
 tools/wgtscan/            Scanner CLI (filesystem walk lives here, not in core)
 tests/                    Unit tests (dependency-free harness)
 fuzz/                     libFuzzer targets plus a replay driver
+scripts/                  Developer scripts (remote macOS build over SSH)
 ```
 
 Planned: `pal/win-km`, `pal/linux-km`, `pal/netbsd-km`, ... (kernel PALs);
@@ -78,6 +79,16 @@ All presets build with warnings as errors.
 On Windows, libFuzzer targets are not supported (LLVM's prebuilt Windows
 libFuzzer depends on a specific MSVC STL). Use the `asan` preset and
 `fuzz_detect_replay` to re-run inputs there.
+
+To build and test on a Mac from a Windows machine, add the Mac's checkout as
+an SSH remote and run the script; it builds the last commit in a separate
+worktree on the Mac, so the Mac's own checkout is left alone:
+
+```powershell
+git remote add mac user@host:path/to/SystemInfo
+./scripts/mac-build.ps1            # presets clang and asan
+./scripts/mac-build.ps1 -Preset clang
+```
 
 ## Running wgtscan
 
