@@ -118,7 +118,7 @@ Java class files, WebAssembly.
 |----------|------------------|--------------|
 | Windows  | Tested (MSVC 2022, Clang 22) | Not started |
 | Linux    | Tested (GCC 13)  | Not started  |
-| macOS    | CI only          | Not planned (use Endpoint Security) |
+| macOS    | Tested (Apple clang 17, macOS 15 x86_64) | Not planned (use Endpoint Security) |
 | BSD, Solaris | Untested     | Not started  |
 
 The BSD, Solaris, and Darwin kernel branches of `wgt_platform.h` have not
