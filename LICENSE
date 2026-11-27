@@ -1,0 +1,16 @@
+SystemInfo is dual-licensed. You may use, copy, modify, and distribute it
+under the terms of either:
+
+  * the MIT License (see LICENSE-MIT), or
+  * the GNU General Public License, version 2 only (see LICENSE-GPL-2.0),
+
+at your option.
+
+SPDX-License-Identifier: MIT OR GPL-2.0-only
+
+Every source file carries this identifier. The GPL-2.0 option lets the
+common code be built into GPL-licensed kernels (for example as a Linux
+kernel module declared with MODULE_LICENSE("Dual MIT/GPL")); the MIT option
+covers everything else, including proprietary products and Windows drivers.
+
+Copyright (c) 2026 Daniel M. Teal

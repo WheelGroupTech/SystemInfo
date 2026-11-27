@@ -1,1 +1,130 @@
-"# SystemInfo" 
+# SystemInfo
+
+Tools for analyzing entire systems running Windows, Linux, macOS, the BSDs,
+and Solaris. The first tool, `wgtscan`, finds every executable file on a
+system and identifies its format. Signature verification (Authenticode,
+Windows catalogs, Mach-O code signatures, ELF signature schemes) comes next.
+
+All analysis code is portable C11 in one common core that compiles unchanged
+in user space and in kernel space.
+
+## Layout
+
+```
+include/wgt/              Core public headers
+  wgt_platform.h          The ONLY place that tests OS, compiler, or user/kernel
+  wgt_status.h            Status codes (never errno/NTSTATUS in core)
+  wgt_checked.h           Overflow-checked arithmetic for untrusted values
+  wgt_span.h              Bounds-checked byte views, endian-explicit readers
+  wgt_alloc.h             Allocator contract (caller supplies memory)
+  wgt_reader.h            Positional read interface (caller supplies file access)
+  wgt_text.h              UTF-8 / WTF-8 / UTF-16
+  wgt_detect.h            Executable format detection
+core/                     Portable, OS-free, kernel-safe C (list in core/sources.cmake)
+pal/                      Platform abstraction layers
+  include/wgt/wgt_pal.h   User-space PAL API
+  win-user/               Win32
+  posix-user/             Linux, macOS, BSD, Solaris
+tools/wgtscan/            Scanner CLI (filesystem walk lives here, not in core)
+tests/                    Unit tests (dependency-free harness)
+fuzz/                     libFuzzer targets plus a replay driver
+```
+
+Planned: `pal/win-km`, `pal/linux-km`, `pal/netbsd-km`, ... (kernel PALs);
+`crypto/` backends (BCrypt, Linux kernel crypto, CommonCrypto, Mbed TLS /
+OpenSSL); `core/pe`, `core/elf`, `core/macho`, `core/der`, `core/cms`,
+`core/sig` parsers.
+
+## Rules for core/
+
+These keep the core usable in a Windows driver, a Linux module, and a CLI.
+
+1. **No OS or C runtime headers.** Include only `wgt/` headers;
+   `wgt_platform.h` provides the fixed-width types, `bool`, `size_t`, and
+   `wgt_memcpy`/`wgt_memset`/`wgt_memcmp`.
+2. **No hidden resources.** Memory comes from a caller's `wgt_alloc`, file
+   data from a caller's `wgt_reader`. No globals with mutable state, no locks,
+   no logging, no threads.
+3. **Never overlay structs on file data.** Read every field with the
+   `wgt_rd_*` accessors. Check all offset/size arithmetic with `wgt_checked.h`.
+4. **Kernel-safe code.** No floating point, no VLAs, no recursion bounded by
+   input, stack frames under 1 KB (enforced with `-Wframe-larger-than`).
+5. **Portable C11.** Must build warning-free with MSVC, Clang, and GCC.
+   Never use `long` for sizes (it is 32-bit on 64-bit Windows).
+6. **Names are length-counted bytes.** WTF-8 on Windows so unpaired UTF-16
+   surrogates round-trip; arbitrary bytes on Unix.
+7. **Every parser gets a fuzz target.**
+
+## Building
+
+Requires CMake 3.22+ and a C11 compiler. Presets:
+
+| Preset  | Toolchain                              | Hosts               |
+|---------|----------------------------------------|---------------------|
+| `msvc`  | Visual Studio 2022, x64                | Windows             |
+| `clang` | Clang + Ninja, Debug                   | all                 |
+| `gcc`   | GCC + Ninja, Debug                     | Linux, BSD, Solaris |
+| `asan`  | Clang + AddressSanitizer/UBSan         | all                 |
+| `fuzz`  | Clang + libFuzzer + ASan, optimized    | Linux, macOS        |
+
+```sh
+cmake --preset clang
+cmake --build --preset clang
+ctest --preset clang
+```
+
+All presets build with warnings as errors.
+
+On Windows, libFuzzer targets are not supported (LLVM's prebuilt Windows
+libFuzzer depends on a specific MSVC STL). Use the `asan` preset and
+`fuzz_detect_replay` to re-run inputs there.
+
+## Running wgtscan
+
+```sh
+wgtscan [-a] [-x] PATH...
+```
+
+Walks each path and prints one JSON object per line for every recognised
+executable:
+
+```json
+{"path":"C:\\Windows\\System32\\kernel32.dll","size":862016,"format":"pe","kind":"dll","bits":64,"endian":"le","machine":"x64","machine_id":34404,"subtype":3,"flags":["dll"]}
+{"path":"/usr/bin/ldd","size":5383,"format":"script","kind":"script","exec_perm":true,"interp":"/bin/bash"}
+```
+
+- `-a` also reports unrecognised files; `-x` stays on one filesystem (Unix).
+- Symbolic links, junctions, and reparse points are not followed inside a
+  walk; a symlink named on the command line is resolved.
+- Paths that are not valid UTF-8 are written with U+FFFD plus an exact
+  `path_hex` copy.
+- Errors (for example `"error":"access"`) are reported per path; the exit
+  status is 1 if any occurred. Run elevated for a complete inventory.
+
+Detected formats: PE (PE32/PE32+, DLL, native/driver, EFI, .NET), DOS MZ,
+ELF (32/64, either byte order), Mach-O (thin and universal), `#!` scripts,
+Java class files, WebAssembly.
+
+## Status
+
+| Platform | User-space build | Kernel build |
+|----------|------------------|--------------|
+| Windows  | Tested (MSVC 2022, Clang 22) | Not started |
+| Linux    | Tested (GCC 13)  | Not started  |
+| macOS    | CI only          | Not planned (use Endpoint Security) |
+| BSD, Solaris | Untested     | Not started  |
+
+The BSD, Solaris, and Darwin kernel branches of `wgt_platform.h` have not
+been compiled yet.
+
+## License
+
+Dual-licensed under the [MIT License](LICENSE-MIT) or the
+[GNU GPL, version 2 only](LICENSE-GPL-2.0), at your option; see
+[LICENSE](LICENSE). Each source file starts with
+`SPDX-License-Identifier: MIT OR GPL-2.0-only`.
+
+The GPL option allows the core to be linked into GPL-licensed kernels; a
+Linux module built from it declares `MODULE_LICENSE("Dual MIT/GPL")`. The MIT
+option covers everything else, including proprietary products and Windows
+drivers.
