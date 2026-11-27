@@ -1,0 +1,20 @@
+# Keep LF line endings everywhere, regardless of core.autocrlf, so sources
+# are identical on Windows, Unix, and in kernel build trees.
+* text=auto eol=lf
+
+# Windows-only scripts that cmd.exe expects with CRLF.
+*.bat text eol=crlf
+*.cmd text eol=crlf
+
+# Binary data (test samples, fuzz corpora) must never be converted.
+*.exe  binary
+*.dll  binary
+*.sys  binary
+*.so   binary
+*.dylib binary
+*.o    binary
+*.obj  binary
+*.lib  binary
+*.a    binary
+*.cat  binary
+*.bin  binary
