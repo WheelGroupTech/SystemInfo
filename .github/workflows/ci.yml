@@ -36,8 +36,12 @@ jobs:
       - run: sudo apt-get update && sudo apt-get install -y ninja-build clang
       - run: cmake --preset fuzz
       - run: cmake --build --preset fuzz
-      - name: Fuzz wgt_detect for 2 minutes
+      - name: Fuzz wgt_detect for 1 minute
         run: |
           mkdir -p corpus
           cp /bin/ls /bin/sh /usr/bin/ldd corpus/
-          ./build/fuzz/fuzz_detect -max_total_time=120 -max_len=4096 corpus
+          ./build/fuzz/fuzz_detect -max_total_time=60 -max_len=4096 corpus
+      - name: Fuzz wgt_authenticode_check for 1 minute
+        run: |
+          mkdir -p corpus-authenticode
+          ./build/fuzz/fuzz_authenticode -max_total_time=60 -max_len=8192 corpus-authenticode

@@ -1,9 +1,38 @@
 /* SPDX-License-Identifier: MIT OR GPL-2.0-only */
+#include <stdlib.h>
 #include <string.h>
 
 #include "wgt_test.h"
 
 int wgt_test_failures = 0;
+
+static size_t g_live;
+
+static void *test_alloc(void *ctx, size_t size)
+{
+    void *p = malloc(size);
+    WGT_UNUSED(ctx);
+    if (p != NULL)
+        g_live++;
+    return p;
+}
+
+static void test_free(void *ctx, void *ptr, size_t size)
+{
+    WGT_UNUSED(ctx);
+    WGT_UNUSED(size);
+    if (ptr != NULL) {
+        g_live--;
+        free(ptr);
+    }
+}
+
+const wgt_alloc wgt_test_heap = { NULL, test_alloc, test_free };
+
+size_t wgt_test_live_allocs(void)
+{
+    return g_live;
+}
 
 static const struct {
     const char *name;
@@ -14,6 +43,9 @@ static const struct {
     { "reader", test_reader },
     { "text", test_text },
     { "detect", test_detect },
+    { "hash", test_hash },
+    { "der", test_der },
+    { "authenticode", test_authenticode },
 };
 
 /* Runs every test, or only those named on the command line. */
@@ -32,7 +64,7 @@ int main(int argc, char **argv)
             continue;
         k_tests[i].fn();
         ran++;
-        printf("%-10s %s\n", k_tests[i].name, wgt_test_failures == before ? "ok" : "FAILED");
+        printf("%-12s %s\n", k_tests[i].name, wgt_test_failures == before ? "ok" : "FAILED");
     }
     printf("%d test group(s), %d failure(s)\n", ran, wgt_test_failures);
     return wgt_test_failures == 0 && ran > 0 ? 0 : 1;

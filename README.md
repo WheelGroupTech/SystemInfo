@@ -2,8 +2,11 @@
 
 Tools for analyzing entire systems running Windows, Linux, macOS, the BSDs,
 and Solaris. The first tool, `wgtscan`, finds every executable file on a
-system and identifies its format. Signature verification (Authenticode,
-Windows catalogs, Mach-O code signatures, ELF signature schemes) comes next.
+system and identifies its format. Signature verification is under way:
+`wgtscan -s` checks embedded Authenticode signatures of PE files against
+the image (see [Signatures](#signatures)). Signer verification, certificate
+chains, Windows catalogs, Mach-O code signatures, and ELF signature schemes
+come next.
 
 All analysis code is portable C11 in one common core that compiles unchanged
 in user space and in kernel space.
@@ -20,7 +23,13 @@ include/wgt/              Core public headers
   wgt_reader.h            Positional read interface (caller supplies file access)
   wgt_text.h              UTF-8 / WTF-8 / UTF-16
   wgt_detect.h            Executable format detection
+  wgt_hash.h              Hash algorithms and the hash provider contract
+  wgt_der.h               Strict, non-recursive DER reader
+  wgt_pe.h                PE image layout (checksum, certificate table, sections)
+  wgt_authenticode.h      Embedded Authenticode signature checks
 core/                     Portable, OS-free, kernel-safe C (list in core/sources.cmake)
+crypto/                   Hash providers (list in crypto/sources.cmake)
+  soft/                   Portable MD5, SHA-1, SHA-2, same rules as core/
 pal/                      Platform abstraction layers
   include/wgt/wgt_pal.h   User-space PAL API
   win-user/               Win32
@@ -32,9 +41,8 @@ scripts/                  Developer scripts (remote macOS build over SSH)
 ```
 
 Planned: `pal/win-km`, `pal/linux-km`, `pal/netbsd-km`, ... (kernel PALs);
-`crypto/` backends (BCrypt, Linux kernel crypto, CommonCrypto, Mbed TLS /
-OpenSSL); `core/pe`, `core/elf`, `core/macho`, `core/der`, `core/cms`,
-`core/sig` parsers.
+more `crypto/` providers (CNG, Linux kernel crypto, CommonCrypto) and
+public-key verification; `core/x509`, `core/elf`, `core/macho` parsers.
 
 ## Rules for core/
 
@@ -93,7 +101,7 @@ git remote add mac user@host:path/to/SystemInfo
 ## Running wgtscan
 
 ```sh
-wgtscan [-a] [-x] PATH...
+wgtscan [-a] [-s] [-x] PATH...
 ```
 
 Walks each path and prints one JSON object per line for every recognised
@@ -105,7 +113,9 @@ executable:
 {"path":"/bin/cat","size":118992,"format":"macho-fat","kind":"universal","endian":"be","machine":"x86_64","machine_id":16777223,"subtype":2,"slices":[{"arch":"x86_64","machine":"x86_64","machine_id":16777223,"cpusubtype":3,"offset":16384,"size":32832},{"arch":"arm64e","machine":"arm64","machine_id":16777228,"cpusubtype":2147483650,"offset":65536,"size":53456}],"exec_perm":true}
 ```
 
-- `-a` also reports unrecognised files; `-x` stays on one filesystem (Unix).
+- `-a` also reports unrecognised files; `-x` stays on one filesystem (Unix);
+  `-s` checks embedded Authenticode signatures of PE files (see
+  [Signatures](#signatures); this reads every PE file in full).
 - Universal (fat) Mach-O files list every architecture in `slices`, in file
   order, with `arch` named as `lipo -archs` names it (`arm64e`, `x86_64h`,
   `i386`, ...). The top-level `machine` is the first slice and `subtype` is
@@ -122,6 +132,48 @@ executable:
 Detected formats: PE (PE32/PE32+, DLL, native/driver, EFI, .NET), DOS MZ,
 ELF (32/64, either byte order), Mach-O (thin and universal), `#!` scripts,
 Java class files, WebAssembly.
+
+## Signatures
+
+With `-s`, each PE file gets an `authenticode` object:
+
+```json
+{"path":"C:\\Windows\\System32\\ntoskrnl.exe",...,"authenticode":{"signed":true,"digest_alg":"sha256","digest_ok":true,"content_ok":true,"digest":"4e50...7073","signers":1,"nested":1}}
+```
+
+- `signed` means the certificate table holds a PKCS#7 SignedData. Files
+  signed only through a Windows catalog (most of `System32`) show
+  `"signed":false`; catalogs are not read yet.
+- `digest_ok`: the Authenticode hash of the file equals the hash recorded
+  in the signature. On a mismatch, `file_digest` gives the computed hash.
+- `content_ok`: the signer's `messageDigest` attribute matches the signed
+  content, which links the recorded hash to what the signer signed.
+- `nested` counts nested signatures (for example a SHA-256 signature next
+  to an older SHA-1 one); they are not checked yet.
+- `pe_flags` reports layouts that are often used to hide data, such as
+  `data_after_cert_table`.
+- `error` means the signature could not be checked (for example
+  `malformed`, often an uninstaller whose certificate entry points past the
+  end of the file). `digest_ok` and `content_ok` are then left out.
+- Old files signed with MD5 are checked like any other (`"digest_alg":"md5"`),
+  but MD5 collisions are practical, so a match there is weak evidence.
+
+**What this does not check yet:** the signer's RSA/ECDSA signature, the
+certificate chain, trust roots, revocation, and timestamps. A `digest_ok`
+file is unmodified relative to its signature, but who signed it is not
+established.
+
+The image hash covers the file up to the certificate table, leaving out the
+PE checksum and the certificate directory entry. This is the linear method
+signtool uses. It also covers bytes between sections, which the 2008
+Authenticode specification leaves out, so tampering there is detected.
+
+Checked against Windows on one Windows 11 machine (`System32` and both
+`Program Files` trees, 188,692 PE files, 166,169 with embedded signatures):
+the two hash mismatches found are the two files `Get-AuthenticodeSignature`
+reports as `HashMismatch`, the files with `malformed` certificate tables are
+the ones it reports as `NotSigned`, and a random sample of 1,500 `digest_ok`
+files had no mismatch on the Windows side.
 
 ## Status
 

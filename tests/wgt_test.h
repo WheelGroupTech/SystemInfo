@@ -6,8 +6,13 @@
 #include <stdio.h>
 
 #include "wgt/wgt_platform.h"
+#include "wgt/wgt_alloc.h"
 
 extern int wgt_test_failures;
+
+/* malloc-backed allocator that counts live allocations, to catch leaks. */
+extern const wgt_alloc wgt_test_heap;
+size_t wgt_test_live_allocs(void);
 
 #define WGT_CHECK(cond)                                                        \
     do {                                                                       \
@@ -35,5 +40,8 @@ void test_checked(void);
 void test_reader(void);
 void test_text(void);
 void test_detect(void);
+void test_hash(void);
+void test_der(void);
+void test_authenticode(void);
 
 #endif /* WGT_TEST_H */

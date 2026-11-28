@@ -20,8 +20,10 @@ function(wgt_warnings target)
         target_compile_options(${target} PRIVATE
             -Wall -Wextra -Wpedantic -Wshadow -Wconversion -Wvla -Wundef
             -Wstrict-prototypes -Wmissing-prototypes -Wformat=2)
-        if(ARG_CORE)
+        if(ARG_CORE AND NOT WGT_SANITIZE)
             # Kernel stacks are 12-24 KB; keep every core frame small.
+            # Sanitizers pad locals with redzones, so the limit is enforced
+            # on the plain builds (clang, gcc), where it measures real use.
             target_compile_options(${target} PRIVATE -Wframe-larger-than=1024)
         endif()
         if(WGT_WERROR)

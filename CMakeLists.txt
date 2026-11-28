@@ -21,6 +21,14 @@ add_library(wgt_core STATIC ${WGT_CORE_SOURCES})
 target_include_directories(wgt_core PUBLIC include)
 wgt_warnings(wgt_core CORE)
 
+# ---- Portable crypto: a hash provider with the same rules as core ----------
+include(crypto/sources.cmake)
+list(TRANSFORM WGT_CRYPTO_SOFT_SOURCES PREPEND crypto/)
+add_library(wgt_crypto_soft STATIC ${WGT_CRYPTO_SOFT_SOURCES})
+target_include_directories(wgt_crypto_soft PUBLIC crypto/include)
+target_link_libraries(wgt_crypto_soft PUBLIC wgt_core)
+wgt_warnings(wgt_crypto_soft CORE)
+
 # ---- User-space platform abstraction layer --------------------------------
 if(WIN32)
     add_library(wgt_pal STATIC pal/win-user/wgt_pal_win.c)
@@ -39,18 +47,22 @@ if(WGT_BUILD_TOOLS)
         set(WGTSCAN_WALK tools/wgtscan/walk_posix.c)
     endif()
     add_executable(wgtscan tools/wgtscan/main.c ${WGTSCAN_WALK})
-    target_link_libraries(wgtscan PRIVATE wgt_pal)
+    target_link_libraries(wgtscan PRIVATE wgt_pal wgt_crypto_soft)
     if(WIN32)
         target_link_libraries(wgtscan PRIVATE shell32)
     endif()
     wgt_warnings(wgtscan)
 endif()
 
+# fuzz/fuzz_<name>.c for each name.
+set(WGT_FUZZ_TARGETS detect authenticode)
+
 # ---- Tests ----------------------------------------------------------------
 if(WGT_BUILD_TESTS)
     enable_testing()
-    add_executable(wgt_tests tests/test_main.c tests/test_core.c tests/test_detect.c)
-    target_link_libraries(wgt_tests PRIVATE wgt_core)
+    add_executable(wgt_tests tests/test_main.c tests/test_core.c tests/test_detect.c
+                   tests/test_hash.c tests/test_der.c tests/test_authenticode.c)
+    target_link_libraries(wgt_tests PRIVATE wgt_crypto_soft) # brings wgt_core
     wgt_warnings(wgt_tests)
     add_test(NAME unit COMMAND wgt_tests)
     wgt_test_env(unit)
@@ -63,13 +75,15 @@ if(WGT_BUILD_TESTS)
         wgt_test_env(wgtscan_self)
     endif()
 
-    # The fuzz target also builds as a plain replay tool on every compiler.
-    add_executable(fuzz_detect_replay fuzz/fuzz_detect.c fuzz/replay_main.c)
-    target_link_libraries(fuzz_detect_replay PRIVATE wgt_core)
-    wgt_warnings(fuzz_detect_replay)
-    add_test(NAME fuzz_replay_smoke
-             COMMAND fuzz_detect_replay $<TARGET_FILE:fuzz_detect_replay>)
-    wgt_test_env(fuzz_replay_smoke)
+    # Each fuzz target also builds as a plain replay tool on every compiler.
+    foreach(target IN LISTS WGT_FUZZ_TARGETS)
+        add_executable(fuzz_${target}_replay fuzz/fuzz_${target}.c fuzz/replay_main.c)
+        target_link_libraries(fuzz_${target}_replay PRIVATE wgt_crypto_soft)
+        wgt_warnings(fuzz_${target}_replay)
+        add_test(NAME fuzz_${target}_replay_smoke
+                 COMMAND fuzz_${target}_replay $<TARGET_FILE:fuzz_${target}_replay>)
+        wgt_test_env(fuzz_${target}_replay_smoke)
+    endforeach()
 endif()
 
 # ---- libFuzzer ------------------------------------------------------------
@@ -83,9 +97,11 @@ if(WGT_BUILD_FUZZ)
         # fuzz_detect_replay with the asan preset on Windows.
         message(FATAL_ERROR "WGT_BUILD_FUZZ is supported on Linux and macOS")
     endif()
-    add_executable(fuzz_detect fuzz/fuzz_detect.c)
-    target_link_libraries(fuzz_detect PRIVATE wgt_core)
-    target_compile_options(fuzz_detect PRIVATE -fsanitize=fuzzer)
-    target_link_options(fuzz_detect PRIVATE -fsanitize=fuzzer)
-    wgt_warnings(fuzz_detect)
+    foreach(target IN LISTS WGT_FUZZ_TARGETS)
+        add_executable(fuzz_${target} fuzz/fuzz_${target}.c)
+        target_link_libraries(fuzz_${target} PRIVATE wgt_crypto_soft)
+        target_compile_options(fuzz_${target} PRIVATE -fsanitize=fuzzer)
+        target_link_options(fuzz_${target} PRIVATE -fsanitize=fuzzer)
+        wgt_warnings(fuzz_${target})
+    endforeach()
 endif()

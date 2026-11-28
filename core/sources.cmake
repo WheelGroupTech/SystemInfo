@@ -7,4 +7,8 @@ set(WGT_CORE_SOURCES
     wgt_reader.c
     text/wgt_text.c
     detect/wgt_detect.c
+    hash/wgt_hash.c
+    der/wgt_der.c
+    pe/wgt_pe.c
+    sig/wgt_authenticode.c
 )

@@ -2,7 +2,7 @@
 /*
  * wgtscan - find executable files and report their formats as JSON lines.
  *
- *   wgtscan [-a] [-x] PATH...
+ *   wgtscan [-a] [-s] [-x] PATH...
  */
 #if defined(_WIN32)
 #  ifndef WIN32_LEAN_AND_MEAN
@@ -15,14 +15,19 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "wgt/wgt_authenticode.h"
 #include "wgt/wgt_detect.h"
 #include "wgt/wgt_pal.h"
+#include "wgt/wgt_pe.h"
+#include "wgt/wgt_soft_hash.h"
 #include "wgt/wgt_text.h"
 #include "walk.h"
 
 typedef struct scan {
     bool all;
+    bool sigs;
     uint64_t files, matched, errors;
+    uint64_t sig_checked, sig_signed, sig_ok, sig_bad, sig_errors;
 } scan;
 
 /* Writes s as a JSON string. Bytes that are not UTF-8 become U+FFFD;
@@ -122,6 +127,75 @@ static void print_fat_slices(FILE *o, const wgt_reader *rd, uint32_t count)
     fputc(']', o);
 }
 
+static void print_hex(FILE *o, const char *key, const uint8_t *p, size_t n)
+{
+    size_t i;
+    fprintf(o, ",\"%s\":\"", key);
+    for (i = 0; i < n; i++)
+        fprintf(o, "%02x", (unsigned)p[i]);
+    fputc('"', o);
+}
+
+/* Checks the embedded Authenticode signature and prints "authenticode":{...}. */
+static void print_authenticode(scan *s, FILE *o, const wgt_reader *rd)
+{
+    static const struct { uint32_t bit; const char *name; } k[] = {
+        { WGT_PE_F_CERT_RANGE, "cert_out_of_file" },
+        { WGT_PE_F_CERT_NOT_END, "data_after_cert_table" },
+        { WGT_PE_F_CERT_OVERLAP, "cert_table_overlaps_image" },
+        { WGT_PE_F_SECT_PAST_END, "section_past_eof" },
+    };
+    wgt_authenticode ac;
+    wgt_status st;
+    size_t i;
+    bool first = true;
+
+    st = wgt_authenticode_check(rd, wgt_pal_heap(), wgt_soft_hash_provider(), &ac);
+    s->sig_checked++;
+    fputs(",\"authenticode\":{", o);
+    fprintf(o, "\"signed\":%s", (ac.flags & WGT_AC_SIGNED) ? "true" : "false");
+    if (ac.flags & WGT_AC_SIGNED) {
+        s->sig_signed++;
+        fprintf(o, ",\"digest_alg\":\"%s\"", wgt_hash_name(ac.digest_alg));
+        if (ac.signer_alg != ac.digest_alg)
+            fprintf(o, ",\"signer_alg\":\"%s\"", wgt_hash_name(ac.signer_alg));
+        if (ac.digest_len != 0) {
+            bool ok = (ac.flags & WGT_AC_DIGEST_OK) != 0;
+            /* After an error the checks did not run: leave the verdicts
+             * out rather than report them as false. */
+            if (WGT_SUCCEEDED(st))
+                fprintf(o, ",\"digest_ok\":%s,\"content_ok\":%s", ok ? "true" : "false",
+                        (ac.flags & WGT_AC_CONTENT_OK) ? "true" : "false");
+            print_hex(o, "digest", ac.signed_digest, ac.digest_len);
+            if (!ok && WGT_SUCCEEDED(st))
+                print_hex(o, "file_digest", ac.file_digest, ac.digest_len);
+            if (ok && (ac.flags & WGT_AC_CONTENT_OK))
+                s->sig_ok++;
+            else if (WGT_SUCCEEDED(st))
+                s->sig_bad++;
+        }
+        fprintf(o, ",\"signers\":%lu,\"nested\":%lu", (unsigned long)ac.signers,
+                (unsigned long)ac.nested);
+        if (ac.entries > 1)
+            fprintf(o, ",\"entries\":%lu", (unsigned long)ac.entries);
+    }
+    if (ac.pe_flags != 0) {
+        fputs(",\"pe_flags\":[", o);
+        for (i = 0; i < WGT_ARRAY_COUNT(k); i++) {
+            if (ac.pe_flags & k[i].bit) {
+                fprintf(o, "%s\"%s\"", first ? "" : ",", k[i].name);
+                first = false;
+            }
+        }
+        fputc(']', o);
+    }
+    if (WGT_FAILED(st)) {
+        s->sig_errors++;
+        fprintf(o, ",\"error\":\"%s\"", wgt_status_name(st));
+    }
+    fputc('}', o);
+}
+
 static void print_error(scan *s, const char *path, wgt_status st)
 {
     s->errors++;
@@ -179,6 +253,8 @@ static void on_entry(void *ctx, const char *path, const walk_entry *e)
     print_flags(stdout, r.flags);
     if (r.format == WGT_FMT_MACHO_FAT)
         print_fat_slices(stdout, wgt_file_reader(f), r.subtype);
+    if (s->sigs && r.format == WGT_FMT_PE)
+        print_authenticode(s, stdout, wgt_file_reader(f));
     wgt_file_close(f);
     if (e->has_mode)
         printf(",\"exec_perm\":%s", (e->mode & 0111u) ? "true" : "false");
@@ -191,9 +267,10 @@ static void on_entry(void *ctx, const char *path, const walk_entry *e)
 
 static void usage(void)
 {
-    fputs("usage: wgtscan [-a] [-x] PATH...\n"
+    fputs("usage: wgtscan [-a] [-s] [-x] PATH...\n"
           "  Walks each PATH and prints one JSON object per executable file.\n"
           "  -a  also report files whose format is not recognised\n"
+          "  -s  check embedded Authenticode signatures of PE files (reads whole files)\n"
           "  -x  stay on the filesystem of each PATH (Unix)\n",
           stderr);
 }
@@ -209,6 +286,8 @@ static int run(int argc, char **argv)
     for (i = 1; i < argc; i++) {
         if (strcmp(argv[i], "-a") == 0)
             s.all = true;
+        else if (strcmp(argv[i], "-s") == 0)
+            s.sigs = true;
         else if (strcmp(argv[i], "-x") == 0)
             opts.one_filesystem = true;
         else if (strcmp(argv[i], "-h") == 0 || strcmp(argv[i], "--help") == 0) {
@@ -236,6 +315,13 @@ static int run(int argc, char **argv)
     fprintf(stderr, "wgtscan: %llu files, %llu recognised, %llu errors\n",
             (unsigned long long)s.files, (unsigned long long)s.matched,
             (unsigned long long)s.errors);
+    if (s.sigs)
+        fprintf(stderr,
+                "wgtscan: %llu PE files checked, %llu signed: %llu hash ok, %llu mismatch, "
+                "%llu errors\n",
+                (unsigned long long)s.sig_checked, (unsigned long long)s.sig_signed,
+                (unsigned long long)s.sig_ok, (unsigned long long)s.sig_bad,
+                (unsigned long long)s.sig_errors);
     return s.errors ? 1 : 0;
 }
 
