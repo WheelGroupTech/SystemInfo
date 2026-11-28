@@ -42,6 +42,8 @@ void test_text(void);
 void test_detect(void);
 void test_hash(void);
 void test_der(void);
+void test_pubkey(void);
+void test_x509(void);
 void test_authenticode(void);
 
 #endif /* WGT_TEST_H */

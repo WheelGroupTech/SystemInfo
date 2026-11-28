@@ -20,6 +20,7 @@
 #include "wgt/wgt_pal.h"
 #include "wgt/wgt_pe.h"
 #include "wgt/wgt_soft_hash.h"
+#include "wgt/wgt_soft_pubkey.h"
 #include "wgt/wgt_text.h"
 #include "walk.h"
 
@@ -28,6 +29,7 @@ typedef struct scan {
     bool sigs;
     uint64_t files, matched, errors;
     uint64_t sig_checked, sig_signed, sig_ok, sig_bad, sig_errors;
+    uint64_t signer_ok, signer_bad, signer_unchecked, chain_ok;
 } scan;
 
 /* Writes s as a JSON string. Bytes that are not UTF-8 become U+FFFD;
@@ -136,6 +138,55 @@ static void print_hex(FILE *o, const char *key, const uint8_t *p, size_t n)
     fputc('"', o);
 }
 
+static void print_bool(FILE *o, const char *key, bool v)
+{
+    fprintf(o, ",\"%s\":%s", key, v ? "true" : "false");
+}
+
+/* "key":true/false when the check ran to a verdict, else "key_error":"why". */
+static void print_verdict(FILE *o, const char *key, wgt_status st)
+{
+    if (st == WGT_OK || st == WGT_E_BAD_SIGNATURE)
+        print_bool(o, key, st == WGT_OK);
+    else
+        fprintf(o, ",\"%s_error\":\"%s\"", key, wgt_status_name(st));
+}
+
+static void print_name(FILE *o, const char *key, const char *name, size_t len)
+{
+    if (len == 0)
+        return;
+    fprintf(o, ",\"%s\":", key);
+    (void)json_str(o, name, len);
+}
+
+/* Signer and chain results, for a signed file. */
+static void print_signer(scan *s, FILE *o, const wgt_authenticode *ac)
+{
+    if (ac->signer_status == WGT_OK)
+        s->signer_ok++;
+    else if (ac->signer_status == WGT_E_BAD_SIGNATURE)
+        s->signer_bad++;
+    else
+        s->signer_unchecked++;
+    if (ac->flags & WGT_AC_CHAIN_OK)
+        s->chain_ok++;
+
+    print_verdict(o, "signer_ok", ac->signer_status);
+    if (ac->signer_status == WGT_E_NOT_FOUND)
+        return; /* no signer certificate, so nothing more to say */
+    print_name(o, "signer", ac->signer_name, ac->signer_name_len);
+    if (ac->signer_key == WGT_KEY_RSA || ac->signer_key == WGT_KEY_EC)
+        fprintf(o, ",\"signer_key\":\"%s-%lu\"", wgt_key_type_name(ac->signer_key),
+                (unsigned long)ac->signer_key_bits);
+    print_bool(o, "code_signing", (ac->flags & WGT_AC_CODE_SIGNING) != 0);
+    print_verdict(o, "chain_ok", ac->chain_status);
+    fprintf(o, ",\"chain\":%lu,\"certs\":%lu", (unsigned long)ac->chain_len,
+            (unsigned long)ac->certs);
+    print_name(o, "root", ac->root_name, ac->root_name_len);
+    print_bool(o, "root_included", (ac->flags & WGT_AC_ROOT_INCLUDED) != 0);
+}
+
 /* Checks the embedded Authenticode signature and prints "authenticode":{...}. */
 static void print_authenticode(scan *s, FILE *o, const wgt_reader *rd)
 {
@@ -150,7 +201,8 @@ static void print_authenticode(scan *s, FILE *o, const wgt_reader *rd)
     size_t i;
     bool first = true;
 
-    st = wgt_authenticode_check(rd, wgt_pal_heap(), wgt_soft_hash_provider(), &ac);
+    st = wgt_authenticode_check(rd, wgt_pal_heap(), wgt_soft_hash_provider(),
+                                wgt_soft_pubkey_provider(), &ac);
     s->sig_checked++;
     fputs(",\"authenticode\":{", o);
     fprintf(o, "\"signed\":%s", (ac.flags & WGT_AC_SIGNED) ? "true" : "false");
@@ -174,6 +226,7 @@ static void print_authenticode(scan *s, FILE *o, const wgt_reader *rd)
             else if (WGT_SUCCEEDED(st))
                 s->sig_bad++;
         }
+        print_signer(s, o, &ac);
         fprintf(o, ",\"signers\":%lu,\"nested\":%lu", (unsigned long)ac.signers,
                 (unsigned long)ac.nested);
         if (ac.entries > 1)
@@ -315,13 +368,19 @@ static int run(int argc, char **argv)
     fprintf(stderr, "wgtscan: %llu files, %llu recognised, %llu errors\n",
             (unsigned long long)s.files, (unsigned long long)s.matched,
             (unsigned long long)s.errors);
-    if (s.sigs)
+    if (s.sigs) {
         fprintf(stderr,
                 "wgtscan: %llu PE files checked, %llu signed: %llu hash ok, %llu mismatch, "
                 "%llu errors\n",
                 (unsigned long long)s.sig_checked, (unsigned long long)s.sig_signed,
                 (unsigned long long)s.sig_ok, (unsigned long long)s.sig_bad,
                 (unsigned long long)s.sig_errors);
+        fprintf(stderr,
+                "wgtscan: signers: %llu verified, %llu bad signature, %llu not checked; "
+                "%llu chains ok\n",
+                (unsigned long long)s.signer_ok, (unsigned long long)s.signer_bad,
+                (unsigned long long)s.signer_unchecked, (unsigned long long)s.chain_ok);
+    }
     return s.errors ? 1 : 0;
 }
 

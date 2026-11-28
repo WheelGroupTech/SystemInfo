@@ -45,6 +45,8 @@ static const struct {
     { "detect", test_detect },
     { "hash", test_hash },
     { "der", test_der },
+    { "pubkey", test_pubkey },
+    { "x509", test_x509 },
     { "authenticode", test_authenticode },
 };
 

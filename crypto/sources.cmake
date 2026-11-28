@@ -3,4 +3,5 @@
 # portable C that kernel build systems can compile as is.
 set(WGT_CRYPTO_SOFT_SOURCES
     soft/wgt_soft_hash.c
+    soft/wgt_soft_rsa.c
 )

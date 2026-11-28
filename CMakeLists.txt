@@ -55,13 +55,14 @@ if(WGT_BUILD_TOOLS)
 endif()
 
 # fuzz/fuzz_<name>.c for each name.
-set(WGT_FUZZ_TARGETS detect authenticode)
+set(WGT_FUZZ_TARGETS detect authenticode x509)
 
 # ---- Tests ----------------------------------------------------------------
 if(WGT_BUILD_TESTS)
     enable_testing()
     add_executable(wgt_tests tests/test_main.c tests/test_core.c tests/test_detect.c
-                   tests/test_hash.c tests/test_der.c tests/test_authenticode.c)
+                   tests/test_hash.c tests/test_der.c tests/test_pubkey.c
+                   tests/test_x509.c tests/test_authenticode.c)
     target_link_libraries(wgt_tests PRIVATE wgt_crypto_soft) # brings wgt_core
     wgt_warnings(wgt_tests)
     add_test(NAME unit COMMAND wgt_tests)

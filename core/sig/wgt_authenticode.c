@@ -11,8 +11,13 @@
 #include "wgt/wgt_checked.h"
 #include "wgt/wgt_der.h"
 #include "wgt/wgt_pe.h"
+#include "wgt/wgt_x509.h"
 
 #define READ_CHUNK (64u * 1024u)
+
+/* Bounds on chain building, so crafted signatures cannot make it expensive. */
+#define MAX_CHAIN  16u /* certificates from the signer up */
+#define MAX_CHECKS 32u /* certificate signature verifications per signature */
 
 #define WIN_CERT_REVISION_1_0          0x0100u
 #define WIN_CERT_REVISION_2_0          0x0200u
@@ -47,9 +52,22 @@ typedef struct sig_info {
     wgt_span content;        /* SpcIndirectDataContent contents octets */
     wgt_hash_alg signer_alg;
     wgt_span message_digest; /* signer's messageDigest attribute; empty if absent */
+    wgt_span certs;          /* certificates [0] contents; empty if absent */
+    wgt_span sid;            /* SignerIdentifier, whole encoding */
+    wgt_span signed_attrs;   /* signedAttrs [0], whole encoding; empty if absent */
+    wgt_span sig_alg;        /* SignerInfo signatureAlgorithm, whole encoding */
+    wgt_span signature;      /* SignerInfo signature value */
     uint32_t signers;
     uint32_t nested;
 } sig_info;
+
+/* Working state for the signer and chain checks, taken from the allocator. */
+typedef struct chain_work {
+    wgt_x509 cur;   /* the certificate whose issuer is sought */
+    wgt_x509 cand;  /* a candidate issuer */
+    wgt_pubkey key;
+    uint8_t digest[WGT_HASH_MAX_SIZE];
+} chain_work;
 
 #define CHECK(expr)                                                            \
     do {                                                                       \
@@ -103,9 +121,11 @@ static wgt_status parse_signer(wgt_span in, sig_info *si)
 
     CHECK(wgt_der_expect(&in, WGT_DER_INTEGER, &e));
     CHECK(wgt_der_read(&in, &e)); /* issuerAndSerialNumber or [0] subjectKeyIdentifier */
+    si->sid = e.whole;
     CHECK(parse_digest_alg(&in, &si->signer_alg));
     if (wgt_der_peek(in, WGT_DER_CTX_CONS(0))) {
         CHECK(wgt_der_read(&in, &e));
+        si->signed_attrs = e.whole;
         attrs = e.value;
         while (attrs.len != 0) {
             CHECK(next_attr(&attrs, &type, &values));
@@ -119,8 +139,10 @@ static wgt_status parse_signer(wgt_span in, sig_info *si)
             }
         }
     }
-    CHECK(wgt_der_expect(&in, WGT_DER_SEQUENCE, &e));     /* signatureAlgorithm */
-    CHECK(wgt_der_expect(&in, WGT_DER_OCTET_STRING, &e)); /* signature */
+    CHECK(wgt_der_expect(&in, WGT_DER_SEQUENCE, &e)); /* signatureAlgorithm */
+    si->sig_alg = e.whole;
+    CHECK(wgt_der_expect(&in, WGT_DER_OCTET_STRING, &e));
+    si->signature = e.value;
     if (wgt_der_peek(in, WGT_DER_CTX_CONS(1))) {
         CHECK(wgt_der_read(&in, &e));
         attrs = e.value;
@@ -184,8 +206,10 @@ static wgt_status parse_signed_data(wgt_span blob, sig_info *si)
     CHECK(wgt_der_expect(&body, WGT_DER_OCTET_STRING, &e));
     si->digest = e.value;
 
-    if (wgt_der_peek(sd, WGT_DER_CTX_CONS(0)))
-        CHECK(wgt_der_read(&sd, &e)); /* certificates */
+    if (wgt_der_peek(sd, WGT_DER_CTX_CONS(0))) {
+        CHECK(wgt_der_read(&sd, &e));
+        si->certs = e.value;
+    }
     if (wgt_der_peek(sd, WGT_DER_CTX_CONS(1)))
         CHECK(wgt_der_read(&sd, &e)); /* crls */
     CHECK(wgt_der_expect(&sd, WGT_DER_SET, &e));
@@ -199,6 +223,215 @@ static wgt_status parse_signed_data(wgt_span blob, sig_info *si)
     if (si->signers == 0)
         return WGT_E_MALFORMED;
     return parse_signer(signer.value, si);
+}
+
+/* ---- Signer and chain -------------------------------------------------- */
+
+static bool span_eq(wgt_span a, wgt_span b)
+{
+    return a.len == b.len && (a.len == 0 || wgt_memcmp(a.p, b.p, a.len) == 0);
+}
+
+/*
+ * SignerIdentifier ::= CHOICE { issuerAndSerialNumber SEQUENCE { issuer
+ *   Name, serialNumber INTEGER }, subjectKeyIdentifier [0] IMPLICIT OCTET STRING }
+ */
+static bool sid_matches(wgt_span sid, const wgt_x509 *c)
+{
+    wgt_der_elem e, name, serial;
+    wgt_span body;
+
+    if (WGT_FAILED(wgt_der_read(&sid, &e)))
+        return false;
+    if (e.tag == WGT_DER_CTX(0))
+        return c->ski.len != 0 && span_eq(e.value, c->ski);
+    if (e.tag != WGT_DER_SEQUENCE)
+        return false;
+    body = e.value;
+    if (WGT_FAILED(wgt_der_expect(&body, WGT_DER_SEQUENCE, &name)) ||
+        WGT_FAILED(wgt_der_expect(&body, WGT_DER_INTEGER, &serial)))
+        return false;
+    return span_eq(name.whole, c->issuer) && span_eq(serial.value, c->serial);
+}
+
+/*
+ * CertificateChoices: only plain certificates (SEQUENCE) are used; the
+ * obsolete extended and attribute certificate choices are skipped, and so
+ * are certificates this parser rejects.
+ */
+static bool next_cert(wgt_span *certs, wgt_x509 *out)
+{
+    wgt_der_elem e;
+    wgt_span one;
+
+    while (certs->len != 0) {
+        if (WGT_FAILED(wgt_der_read(certs, &e)))
+            return false;
+        if (e.tag != WGT_DER_SEQUENCE)
+            continue;
+        one = e.whole;
+        if (WGT_SUCCEEDED(wgt_x509_parse(&one, out)))
+            return true;
+    }
+    return false;
+}
+
+static uint32_t count_certs(wgt_span certs)
+{
+    wgt_der_elem e;
+    uint32_t n = 0;
+
+    while (certs.len != 0 && WGT_SUCCEEDED(wgt_der_read(&certs, &e)))
+        n++;
+    return n;
+}
+
+/* The signer signs DER(SET OF Attribute): the [0] IMPLICIT tag becomes SET. */
+static wgt_status hash_signed_attrs(const wgt_hash_provider *hp, const wgt_alloc *a,
+                                    wgt_hash_alg alg, wgt_span attrs, uint8_t *digest)
+{
+    static const uint8_t set_tag = WGT_DER_SET;
+    void *state;
+    wgt_status st;
+
+    state = wgt_alloc_bytes(a, hp->state_size);
+    if (state == NULL)
+        return WGT_E_NO_MEMORY;
+    st = hp->init_fn(hp->ctx, state, alg);
+    if (WGT_SUCCEEDED(st)) {
+        st = hp->update_fn(hp->ctx, state, &set_tag, 1);
+        if (WGT_SUCCEEDED(st))
+            st = hp->update_fn(hp->ctx, state, attrs.p + 1, attrs.len - 1);
+        if (WGT_SUCCEEDED(st))
+            st = hp->final_fn(hp->ctx, state, digest, WGT_HASH_MAX_SIZE);
+        else
+            hp->abort_fn(hp->ctx, state);
+    }
+    wgt_free_bytes(a, state, hp->state_size);
+    return st;
+}
+
+/* Verifies the signature of the SignerInfo with w->cur, the signer certificate. */
+static wgt_status check_signer(chain_work *w, const wgt_alloc *a, const wgt_hash_provider *hp,
+                               const wgt_pubkey_provider *kp, const sig_info *si,
+                               wgt_authenticode *out)
+{
+    wgt_sig_scheme scheme;
+    wgt_hash_alg hash;
+    size_t n;
+
+    CHECK(wgt_pubkey_parse(w->cur.spki, &w->key));
+    out->signer_key = w->key.type;
+    out->signer_key_bits = w->key.bits;
+    CHECK(wgt_x509_sig_alg(si->sig_alg, &scheme, &hash));
+    n = wgt_hash_size(si->signer_alg);
+    if (n == 0)
+        return WGT_E_UNSUPPORTED;
+    /* Authenticode always has signed attributes; without them the content is signed. */
+    if (si->signed_attrs.len != 0)
+        CHECK(hash_signed_attrs(hp, a, si->signer_alg, si->signed_attrs, w->digest));
+    else
+        CHECK(wgt_hash_span(hp, a, si->signer_alg, si->content, w->digest, sizeof w->digest));
+    return wgt_pubkey_verify(kp, a, &w->key, scheme, si->signer_alg, w->digest, n, si->signature);
+}
+
+/*
+ * Replaces w->cur with the certificate in certs that issued it. Candidates
+ * must have w->cur's issuer as their subject and, when both key
+ * identifiers are present, the matching key identifier. Returns
+ * WGT_E_NOT_FOUND when no candidate names it, or the last verification
+ * failure when candidates exist but none verifies.
+ */
+static wgt_status find_issuer(chain_work *w, const wgt_alloc *a, const wgt_hash_provider *hp,
+                              const wgt_pubkey_provider *kp, wgt_span certs, uint32_t *checks)
+{
+    wgt_status st = WGT_E_NOT_FOUND;
+
+    while (next_cert(&certs, &w->cand)) {
+        if (w->cand.whole.p == w->cur.whole.p || !span_eq(w->cand.subject, w->cur.issuer))
+            continue;
+        if (w->cur.aki.len != 0 && w->cand.ski.len != 0 && !span_eq(w->cur.aki, w->cand.ski))
+            continue;
+        if (++*checks > MAX_CHECKS)
+            return WGT_E_UNSUPPORTED;
+        st = wgt_x509_check_issued(&w->cur, &w->cand, hp, kp, a);
+        if (st == WGT_OK) {
+            w->cur = w->cand;
+            return WGT_OK;
+        }
+    }
+    return st;
+}
+
+static void set_name(char *buf, size_t *len, wgt_span name)
+{
+    if (WGT_FAILED(wgt_x509_display_name(name, buf, WGT_AC_NAME_MAX, len)))
+        *len = 0;
+}
+
+static void check_chain(chain_work *w, const wgt_alloc *a, const wgt_hash_provider *hp,
+                        const wgt_pubkey_provider *kp, wgt_span certs, wgt_authenticode *out)
+{
+    uint32_t checks = 0;
+    wgt_status st;
+
+    out->chain_len = 1;
+    for (;;) {
+        if (w->cur.flags & WGT_X509_F_SELF_ISSUED) {
+            out->flags |= WGT_AC_ROOT_INCLUDED;
+            st = WGT_OK;
+            break;
+        }
+        if (out->chain_len == MAX_CHAIN) {
+            st = WGT_E_MALFORMED; /* a cycle, or absurdly long */
+            break;
+        }
+        st = find_issuer(w, a, hp, kp, certs, &checks);
+        if (st == WGT_E_NOT_FOUND) {
+            st = WGT_OK; /* the issuer is not carried; usually the root */
+            break;
+        }
+        if (WGT_FAILED(st))
+            break;
+        out->chain_len++;
+    }
+    out->chain_status = st;
+    if (st == WGT_OK)
+        out->flags |= WGT_AC_CHAIN_OK;
+    set_name(out->root_name, &out->root_name_len,
+             (w->cur.flags & WGT_X509_F_SELF_ISSUED) ? w->cur.subject : w->cur.issuer);
+}
+
+static void check_signer_and_chain(const wgt_alloc *a, const wgt_hash_provider *hp,
+                                   const wgt_pubkey_provider *kp, const sig_info *si,
+                                   wgt_authenticode *out)
+{
+    chain_work *w;
+    wgt_span certs = si->certs;
+    bool found = false;
+
+    out->certs = count_certs(si->certs);
+    if (kp == NULL)
+        return; /* statuses stay WGT_E_UNSUPPORTED */
+    w = (chain_work *)wgt_alloc_bytes(a, sizeof *w);
+    if (w == NULL) {
+        out->signer_status = out->chain_status = WGT_E_NO_MEMORY;
+        return;
+    }
+    while (!found && next_cert(&certs, &w->cur))
+        found = sid_matches(si->sid, &w->cur);
+    if (!found) {
+        out->signer_status = out->chain_status = WGT_E_NOT_FOUND;
+    } else {
+        set_name(out->signer_name, &out->signer_name_len, w->cur.subject);
+        if (w->cur.flags & WGT_X509_F_EKU_CODE_SIGN)
+            out->flags |= WGT_AC_CODE_SIGNING;
+        out->signer_status = check_signer(w, a, hp, kp, si, out);
+        if (out->signer_status == WGT_OK)
+            out->flags |= WGT_AC_SIGNER_OK;
+        check_chain(w, a, hp, kp, si->certs, out);
+    }
+    wgt_free_bytes(a, w, sizeof *w);
 }
 
 /* ---- Certificate table ------------------------------------------------- */
@@ -301,8 +534,8 @@ static wgt_status image_digest(const wgt_reader *r, const wgt_alloc *a,
 /* ---- Entry point ------------------------------------------------------- */
 
 static wgt_status check_signature(const wgt_reader *r, const wgt_alloc *a,
-                                  const wgt_hash_provider *hp, const wgt_pe_image *pe,
-                                  wgt_span blob, wgt_authenticode *out)
+                                  const wgt_hash_provider *hp, const wgt_pubkey_provider *kp,
+                                  const wgt_pe_image *pe, wgt_span blob, wgt_authenticode *out)
 {
     uint8_t md[WGT_HASH_MAX_SIZE];
     sig_info si;
@@ -315,6 +548,9 @@ static wgt_status check_signature(const wgt_reader *r, const wgt_alloc *a,
     out->nested = si.nested;
     out->digest_alg = si.digest_alg;
     out->signer_alg = si.signer_alg;
+
+    /* Independent of the image hash, so done even when that cannot be. */
+    check_signer_and_chain(a, hp, kp, &si, out);
 
     n = wgt_hash_size(si.digest_alg);
     if (n == 0)
@@ -342,6 +578,7 @@ static wgt_status check_signature(const wgt_reader *r, const wgt_alloc *a,
 
 wgt_status wgt_authenticode_check(const wgt_reader *r, const wgt_alloc *a,
                                   const wgt_hash_provider *hp,
+                                  const wgt_pubkey_provider *kp,
                                   wgt_authenticode *out)
 {
     wgt_pe_image pe;
@@ -354,6 +591,7 @@ wgt_status wgt_authenticode_check(const wgt_reader *r, const wgt_alloc *a,
     if (out == NULL)
         return WGT_E_INVALID_ARG;
     wgt_memset(out, 0, sizeof *out);
+    out->signer_status = out->chain_status = WGT_E_UNSUPPORTED; /* not checked */
     if (r == NULL || a == NULL || hp == NULL)
         return WGT_E_INVALID_ARG;
 
@@ -379,7 +617,7 @@ wgt_status wgt_authenticode_check(const wgt_reader *r, const wgt_alloc *a,
         return WGT_E_NO_MEMORY;
     st = wgt_reader_read_exact(r, (uint64_t)pe.cert_off + 8u, blob, blob_len);
     if (WGT_SUCCEEDED(st))
-        st = check_signature(r, a, hp, &pe, wgt_span_make(blob, blob_len), out);
+        st = check_signature(r, a, hp, kp, &pe, wgt_span_make(blob, blob_len), out);
     wgt_free_bytes(a, blob, blob_len);
     return st;
 }

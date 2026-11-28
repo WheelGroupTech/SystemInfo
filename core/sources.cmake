@@ -10,5 +10,7 @@ set(WGT_CORE_SOURCES
     hash/wgt_hash.c
     der/wgt_der.c
     pe/wgt_pe.c
+    pk/wgt_pubkey.c
+    x509/wgt_x509.c
     sig/wgt_authenticode.c
 )

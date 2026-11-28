@@ -26,6 +26,7 @@ typedef int32_t wgt_status;
 #define WGT_E_OVERFLOW           (-9)  /* arithmetic on untrusted values overflowed */
 #define WGT_E_BUFFER_TOO_SMALL   (-10) /* output buffer cannot hold the result */
 #define WGT_E_NOT_REGULAR        (-11) /* path is not a regular file */
+#define WGT_E_BAD_SIGNATURE      (-12) /* a well-formed signature does not verify */
 
 #define WGT_SUCCEEDED(s) ((s) >= 0)
 #define WGT_FAILED(s)    ((s) < 0)

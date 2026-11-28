@@ -18,3 +18,4 @@
 *.a    binary
 *.cat  binary
 *.bin  binary
+*.der  binary

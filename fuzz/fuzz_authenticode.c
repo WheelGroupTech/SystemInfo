@@ -11,6 +11,7 @@
 #include "wgt/wgt_authenticode.h"
 #include "wgt/wgt_pe.h"
 #include "wgt/wgt_soft_hash.h"
+#include "wgt/wgt_soft_pubkey.h"
 
 static size_t g_live;
 
@@ -48,10 +49,21 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
     if (st == WGT_OK && pe.cert_size != 0 && pe.cert_off == 0)
         WGT_FUZZ_TRAP();
 
-    st = wgt_authenticode_check(&m.reader, &g_heap, wgt_soft_hash_provider(), &ac);
+    st = wgt_authenticode_check(&m.reader, &g_heap, wgt_soft_hash_provider(),
+                                wgt_soft_pubkey_provider(), &ac);
     if (g_live != 0)
         WGT_FUZZ_TRAP(); /* every allocation released, on every path */
-    if ((ac.flags & (WGT_AC_DIGEST_OK | WGT_AC_CONTENT_OK)) && !(ac.flags & WGT_AC_SIGNED))
+    if ((ac.flags & ~(uint32_t)WGT_AC_SIGNED) && !(ac.flags & WGT_AC_SIGNED))
+        WGT_FUZZ_TRAP();
+    if (((ac.flags & WGT_AC_SIGNER_OK) != 0) != (ac.signer_status == WGT_OK))
+        WGT_FUZZ_TRAP();
+    if (((ac.flags & WGT_AC_CHAIN_OK) != 0) != (ac.chain_status == WGT_OK))
+        WGT_FUZZ_TRAP();
+    if ((ac.flags & WGT_AC_ROOT_INCLUDED) && !(ac.flags & WGT_AC_CHAIN_OK))
+        WGT_FUZZ_TRAP();
+    if ((ac.flags & WGT_AC_CHAIN_OK) && (ac.chain_len == 0 || ac.chain_len > ac.certs))
+        WGT_FUZZ_TRAP();
+    if (ac.signer_name_len > WGT_AC_NAME_MAX || ac.root_name_len > WGT_AC_NAME_MAX)
         WGT_FUZZ_TRAP();
     if (ac.flags & WGT_AC_DIGEST_OK) {
         if (st != WGT_OK && st != WGT_E_UNSUPPORTED)

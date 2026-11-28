@@ -1,16 +1,19 @@
 /* SPDX-License-Identifier: MIT OR GPL-2.0-only */
 /*
- * Tests for PE layout and Authenticode over a hand-built PE32+ image with a
- * hand-built PKCS#7 SignedData. The signature value itself is a dummy:
- * only the image hash and messageDigest are checked at this stage.
+ * Tests for PE layout and Authenticode. A hand-built PE32+ image with a
+ * hand-built PKCS#7 SignedData (dummy signature, no certificates) covers
+ * the image hash and the certificate table; images signed by signtool
+ * (tests/data/make-fixtures.ps1) cover the signer and the chain.
  */
 #include <string.h>
 
 #include "wgt_test.h"
 
+#include "data/fixtures.h"
 #include "wgt/wgt_authenticode.h"
 #include "wgt/wgt_pe.h"
 #include "wgt/wgt_soft_hash.h"
+#include "wgt/wgt_soft_pubkey.h"
 
 /* Image layout. */
 #define IMG_PE       0x80u
@@ -240,7 +243,23 @@ static wgt_status check(const uint8_t *img, size_t n, wgt_authenticode *ac)
 {
     wgt_mem_reader m;
     wgt_mem_reader_init(&m, wgt_span_make(img, n));
-    return wgt_authenticode_check(&m.reader, &wgt_test_heap, wgt_soft_hash_provider(), ac);
+    return wgt_authenticode_check(&m.reader, &wgt_test_heap, wgt_soft_hash_provider(),
+                                  wgt_soft_pubkey_provider(), ac);
+}
+
+/* Offset of the last occurrence of pat in p[0..n), or 0. */
+static size_t find_last(const uint8_t *p, size_t n, const void *pat, size_t len)
+{
+    size_t i, at = 0;
+    for (i = 0; i + len <= n; i++)
+        if (memcmp(p + i, pat, len) == 0)
+            at = i;
+    return at;
+}
+
+static bool name_is(const char *buf, size_t len, const char *want)
+{
+    return len == strlen(want) && memcmp(buf, want, len) == 0;
 }
 
 /* ---- Tests ------------------------------------------------------------- */
@@ -299,6 +318,9 @@ static void test_signed(uint8_t *img)
     WGT_CHECK_EQ(ac.entries, 1);
     WGT_CHECK_EQ(ac.signers, 1);
     WGT_CHECK_EQ(ac.nested, 2);
+    WGT_CHECK_EQ(ac.certs, 1);                      /* a placeholder, not a certificate */
+    WGT_CHECK_EQ(ac.signer_status, WGT_E_NOT_FOUND); /* so the signer is not found */
+    WGT_CHECK_EQ(ac.chain_status, WGT_E_NOT_FOUND);
     WGT_CHECK_EQ(ac.digest_alg, WGT_HASH_SHA256);
     WGT_CHECK_EQ(ac.signer_alg, WGT_HASH_SHA256);
     WGT_CHECK_EQ(ac.digest_len, 32);
@@ -360,6 +382,113 @@ static void test_signed(uint8_t *img)
     WGT_CHECK(check(img, n, &ac) == WGT_E_UNSUPPORTED);
 }
 
+/* signtool: RSA-2048 leaf <- RSA-3072 intermediate <- RSA-4096 root (not embedded). */
+static void test_rsa_chain(void)
+{
+    static uint8_t img[sizeof k_pe_rsa_chain];
+    const uint32_t all = WGT_AC_SIGNED | WGT_AC_DIGEST_OK | WGT_AC_CONTENT_OK |
+                         WGT_AC_SIGNER_OK | WGT_AC_CHAIN_OK | WGT_AC_CODE_SIGNING;
+    wgt_mem_reader m;
+    wgt_authenticode ac;
+    size_t n = sizeof img, at;
+
+    memcpy(img, k_pe_rsa_chain, n);
+    WGT_CHECK(check(img, n, &ac) == WGT_OK);
+    WGT_CHECK_EQ(ac.flags, all);
+    WGT_CHECK_EQ(ac.digest_alg, WGT_HASH_SHA256);
+    WGT_CHECK_EQ(ac.signer_status, WGT_OK);
+    WGT_CHECK_EQ(ac.chain_status, WGT_OK);
+    WGT_CHECK_EQ(ac.certs, 2);
+    WGT_CHECK_EQ(ac.chain_len, 2);
+    WGT_CHECK_EQ(ac.signer_key, WGT_KEY_RSA);
+    WGT_CHECK_EQ(ac.signer_key_bits, 2048);
+    WGT_CHECK(name_is(ac.signer_name, ac.signer_name_len, "SystemInfo T\xC3\xABst Signer"));
+    WGT_CHECK(name_is(ac.root_name, ac.root_name_len, "SystemInfo Test Root"));
+
+    /* Without a public-key provider only the hashes are checked. */
+    wgt_mem_reader_init(&m, wgt_span_make(img, n));
+    WGT_CHECK(wgt_authenticode_check(&m.reader, &wgt_test_heap, wgt_soft_hash_provider(), NULL,
+                                     &ac) == WGT_OK);
+    WGT_CHECK_EQ(ac.flags, WGT_AC_SIGNED | WGT_AC_DIGEST_OK | WGT_AC_CONTENT_OK);
+    WGT_CHECK_EQ(ac.signer_status, WGT_E_UNSUPPORTED);
+    WGT_CHECK_EQ(ac.chain_status, WGT_E_UNSUPPORTED);
+    WGT_CHECK_EQ(ac.certs, 2);
+
+    /* The signer's signature: the last 256-byte OCTET STRING in the file. */
+    at = find_last(img, n, "\x04\x82\x01\x00", 4);
+    WGT_CHECK(at > IMG_CERT);
+    img[at + 100] ^= 1;
+    WGT_CHECK(check(img, n, &ac) == WGT_OK);
+    WGT_CHECK_EQ(ac.flags, all & ~WGT_AC_SIGNER_OK);
+    WGT_CHECK_EQ(ac.signer_status, WGT_E_BAD_SIGNATURE);
+    img[at + 100] ^= 1;
+
+    /*
+     * The intermediate's signature (by the RSA-4096 root): 512 bytes plus
+     * the unused-bits octet. The root is not embedded, so nothing here can
+     * check it; that is left to whoever supplies the trusted root.
+     */
+    at = find_last(img, n, "\x03\x82\x02\x01\x00", 5);
+    WGT_CHECK(at > IMG_CERT);
+    img[at + 100] ^= 1;
+    WGT_CHECK(check(img, n, &ac) == WGT_OK);
+    WGT_CHECK_EQ(ac.flags, all);
+    WGT_CHECK_EQ(ac.chain_len, 2);
+    img[at + 100] ^= 1;
+
+    /* The leaf's signature (by the RSA-3072 intermediate): the first link fails. */
+    at = find_last(img, n, "\x03\x82\x01\x81\x00", 5);
+    WGT_CHECK(at > IMG_CERT);
+    img[at + 100] ^= 1;
+    WGT_CHECK(check(img, n, &ac) == WGT_OK);
+    WGT_CHECK_EQ(ac.flags, all & ~WGT_AC_CHAIN_OK);
+    WGT_CHECK_EQ(ac.chain_status, WGT_E_BAD_SIGNATURE);
+    WGT_CHECK_EQ(ac.chain_len, 1);
+    WGT_CHECK(name_is(ac.root_name, ac.root_name_len, "SystemInfo Test Intermediate"));
+    img[at + 100] ^= 1;
+
+    /* The messageDigest attribute: signed content and signer signature both break. */
+    at = find_last(img, n, "\x2A\x86\x48\x86\xF7\x0D\x01\x09\x04\x31\x22\x04\x20", 13);
+    WGT_CHECK(at > IMG_CERT);
+    img[at + 13] ^= 1;
+    WGT_CHECK(check(img, n, &ac) == WGT_OK);
+    WGT_CHECK_EQ(ac.flags, all & ~(WGT_AC_CONTENT_OK | WGT_AC_SIGNER_OK));
+    img[at + 13] ^= 1;
+
+    /* An image byte: only the image hash breaks. */
+    img[0x410] ^= 1;
+    WGT_CHECK(check(img, n, &ac) == WGT_OK);
+    WGT_CHECK_EQ(ac.flags, all & ~WGT_AC_DIGEST_OK);
+    img[0x410] ^= 1;
+
+    /* The signer's serial number: no certificate matches the signer. */
+    at = find_last(img, n, "\x02\x03\x10\x00\x02", 5);
+    WGT_CHECK(at > IMG_CERT);
+    img[at + 4] = 9;
+    WGT_CHECK(check(img, n, &ac) == WGT_OK);
+    WGT_CHECK_EQ(ac.flags, WGT_AC_SIGNED | WGT_AC_DIGEST_OK | WGT_AC_CONTENT_OK);
+    WGT_CHECK_EQ(ac.signer_status, WGT_E_NOT_FOUND);
+    WGT_CHECK_EQ(ac.signer_name_len, 0);
+    WGT_CHECK_EQ(wgt_test_live_allocs(), 0);
+}
+
+/* signtool with a self-signed ECDSA P-256 leaf: the signer is not checked yet. */
+static void test_ec_leaf(void)
+{
+    wgt_authenticode ac;
+
+    WGT_CHECK(check(k_pe_ec_leaf, sizeof k_pe_ec_leaf, &ac) == WGT_OK);
+    WGT_CHECK_EQ(ac.flags, WGT_AC_SIGNED | WGT_AC_DIGEST_OK | WGT_AC_CONTENT_OK |
+                               WGT_AC_CHAIN_OK | WGT_AC_ROOT_INCLUDED | WGT_AC_CODE_SIGNING);
+    WGT_CHECK_EQ(ac.signer_status, WGT_E_UNSUPPORTED);
+    WGT_CHECK_EQ(ac.signer_key, WGT_KEY_EC);
+    WGT_CHECK_EQ(ac.signer_key_bits, 256);
+    WGT_CHECK_EQ(ac.certs, 1);
+    WGT_CHECK_EQ(ac.chain_len, 1);
+    WGT_CHECK(name_is(ac.signer_name, ac.signer_name_len, "SystemInfo Test EC Signer"));
+    WGT_CHECK(name_is(ac.root_name, ac.root_name_len, "SystemInfo Test EC Signer"));
+}
+
 void test_authenticode(void)
 {
     static uint8_t img[IMG_CAP];
@@ -368,6 +497,8 @@ void test_authenticode(void)
 
     test_pe_layout(img);
     test_signed(img);
+    test_rsa_chain();
+    test_ec_leaf();
 
     /* Unsigned image: no error, no flags. */
     n = build_image(img, false, 2);
@@ -377,8 +508,8 @@ void test_authenticode(void)
 
     /* Not a PE image, and bad arguments. */
     WGT_CHECK(check((const uint8_t *)"#!/bin/sh\n", 10, &ac) == WGT_E_INVALID_ARG);
-    WGT_CHECK(wgt_authenticode_check(NULL, &wgt_test_heap, wgt_soft_hash_provider(), &ac) ==
-              WGT_E_INVALID_ARG);
+    WGT_CHECK(wgt_authenticode_check(NULL, &wgt_test_heap, wgt_soft_hash_provider(),
+                                     wgt_soft_pubkey_provider(), &ac) == WGT_E_INVALID_ARG);
     WGT_CHECK(check(img, n, NULL) == WGT_E_INVALID_ARG);
 
     WGT_CHECK_EQ(wgt_test_live_allocs(), 0);

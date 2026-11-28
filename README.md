@@ -3,10 +3,11 @@
 Tools for analyzing entire systems running Windows, Linux, macOS, the BSDs,
 and Solaris. The first tool, `wgtscan`, finds every executable file on a
 system and identifies its format. Signature verification is under way:
-`wgtscan -s` checks embedded Authenticode signatures of PE files against
-the image (see [Signatures](#signatures)). Signer verification, certificate
-chains, Windows catalogs, Mach-O code signatures, and ELF signature schemes
-come next.
+`wgtscan -s` checks embedded Authenticode signatures of PE files: the image
+hash, the signer's RSA signature, and the certificate chain carried in the
+signature (see [Signatures](#signatures)). Trust roots, timestamps, ECDSA,
+Windows catalogs, Mach-O code signatures, and ELF signature schemes come
+next.
 
 All analysis code is portable C11 in one common core that compiles unchanged
 in user space and in kernel space.
@@ -25,24 +26,28 @@ include/wgt/              Core public headers
   wgt_detect.h            Executable format detection
   wgt_hash.h              Hash algorithms and the hash provider contract
   wgt_der.h               Strict, non-recursive DER reader
+  wgt_pubkey.h            Public keys and the signature verifier contract
+  wgt_x509.h              X.509 certificates
   wgt_pe.h                PE image layout (checksum, certificate table, sections)
   wgt_authenticode.h      Embedded Authenticode signature checks
 core/                     Portable, OS-free, kernel-safe C (list in core/sources.cmake)
-crypto/                   Hash providers (list in crypto/sources.cmake)
-  soft/                   Portable MD5, SHA-1, SHA-2, same rules as core/
+crypto/                   Hash and signature providers (list in crypto/sources.cmake)
+  soft/                   Portable MD5, SHA-1, SHA-2, RSA verification, same rules as core/
 pal/                      Platform abstraction layers
   include/wgt/wgt_pal.h   User-space PAL API
   win-user/               Win32
   posix-user/             Linux, macOS, BSD, Solaris
 tools/wgtscan/            Scanner CLI (filesystem walk lives here, not in core)
 tests/                    Unit tests (dependency-free harness)
+  data/                   Generated test vectors and signed images (make-fixtures.ps1)
 fuzz/                     libFuzzer targets plus a replay driver
+  corpus/                 Seed inputs
 scripts/                  Developer scripts (remote macOS build over SSH)
 ```
 
 Planned: `pal/win-km`, `pal/linux-km`, `pal/netbsd-km`, ... (kernel PALs);
 more `crypto/` providers (CNG, Linux kernel crypto, CommonCrypto) and
-public-key verification; `core/x509`, `core/elf`, `core/macho` parsers.
+ECDSA; `core/elf`, `core/macho` parsers.
 
 ## Rules for core/
 
@@ -138,7 +143,7 @@ Java class files, WebAssembly.
 With `-s`, each PE file gets an `authenticode` object:
 
 ```json
-{"path":"C:\\Windows\\System32\\ntoskrnl.exe",...,"authenticode":{"signed":true,"digest_alg":"sha256","digest_ok":true,"content_ok":true,"digest":"4e50...7073","signers":1,"nested":1}}
+{"path":"C:\\Windows\\System32\\ntoskrnl.exe",...,"authenticode":{"signed":true,"digest_alg":"sha256","digest_ok":true,"content_ok":true,"digest":"4e50...7073","signer_ok":true,"signer":"Microsoft Windows","signer_key":"rsa-2048","code_signing":true,"chain_ok":true,"chain":2,"certs":2,"root":"Microsoft Root Certificate Authority 2010","root_included":false,"signers":1,"nested":1}}
 ```
 
 - `signed` means the certificate table holds a PKCS#7 SignedData. Files
@@ -148,6 +153,21 @@ With `-s`, each PE file gets an `authenticode` object:
   in the signature. On a mismatch, `file_digest` gives the computed hash.
 - `content_ok`: the signer's `messageDigest` attribute matches the signed
   content, which links the recorded hash to what the signer signed.
+- `signer_ok`: the signer's signature over its signed attributes verifies
+  with the public key of the certificate that the SignerInfo names
+  (`signer`, `signer_key`). When it cannot be checked, `signer_ok_error`
+  says why: `not_found` (no such certificate in the signature) or
+  `unsupported` (ECDSA and RSA-PSS for now). `code_signing` tells whether
+  that certificate's extended key usage includes code signing.
+- `chain_ok`: starting at the signer certificate, each certificate is
+  signed by the next one found in the signature (matched by name and key
+  identifier), until a self-signed certificate (`"root_included":true`) or
+  one whose issuer is not included. `chain` counts the certificates
+  verified that way, `certs` those carried, and `root` names where the
+  chain ends: the root itself, or the issuer of the last certificate.
+- A file whose `digest_ok`, `content_ok`, `signer_ok`, and `chain_ok` are
+  all true is unmodified since a key in that chain signed it. Whether to
+  trust `root` is not decided yet.
 - `nested` counts nested signatures (for example a SHA-256 signature next
   to an older SHA-1 one); they are not checked yet.
 - `pe_flags` reports layouts that are often used to hide data, such as
@@ -158,10 +178,11 @@ With `-s`, each PE file gets an `authenticode` object:
 - Old files signed with MD5 are checked like any other (`"digest_alg":"md5"`),
   but MD5 collisions are practical, so a match there is weak evidence.
 
-**What this does not check yet:** the signer's RSA/ECDSA signature, the
-certificate chain, trust roots, revocation, and timestamps. A `digest_ok`
-file is unmodified relative to its signature, but who signed it is not
-established.
+**What this does not check yet:** whether the root is trusted, validity
+periods, revocation, timestamps (countersignatures), ECDSA and RSA-PSS
+signers, and nested signatures. Most roots are not embedded, so the last
+link (the root's signature on the top intermediate) is left to whoever
+supplies the trusted root.
 
 The image hash covers the file up to the certificate table, leaving out the
 PE checksum and the certificate directory entry. This is the linear method
@@ -173,7 +194,13 @@ Checked against Windows on one Windows 11 machine (`System32` and both
 the two hash mismatches found are the two files `Get-AuthenticodeSignature`
 reports as `HashMismatch`, the files with `malformed` certificate tables are
 the ones it reports as `NotSigned`, and a random sample of 1,500 `digest_ok`
-files had no mismatch on the Windows side.
+files had no mismatch on the Windows side. Every signer signature verified
+except one ECDSA P-384 signer (`unsupported`), none failed, and every chain
+verified as far as the certificates carried allow. In a random sample of
+1,000 verified files, all were `Valid` in Windows, and each of the 970 that
+Windows checked by embedded signature names the same signer; the other 30
+are also listed in a catalog, and Windows reports the catalog signer for
+them.
 
 ## Status
 

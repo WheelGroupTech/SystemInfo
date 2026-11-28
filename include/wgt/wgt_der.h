@@ -19,11 +19,22 @@
 WGT_BEGIN_DECLS
 
 /* Identifier octets (class, constructed bit, and tag number in one byte). */
+#define WGT_DER_BOOLEAN      0x01u
 #define WGT_DER_INTEGER      0x02u
 #define WGT_DER_BIT_STRING   0x03u
 #define WGT_DER_OCTET_STRING 0x04u
 #define WGT_DER_NULL         0x05u
 #define WGT_DER_OID          0x06u
+#define WGT_DER_UTF8_STRING  0x0Cu
+#define WGT_DER_NUMERIC_STRING 0x12u
+#define WGT_DER_PRINTABLE_STRING 0x13u
+#define WGT_DER_T61_STRING   0x14u /* TeletexString */
+#define WGT_DER_IA5_STRING   0x16u
+#define WGT_DER_UTC_TIME     0x17u
+#define WGT_DER_GENERALIZED_TIME 0x18u
+#define WGT_DER_VISIBLE_STRING 0x1Au
+#define WGT_DER_UNIVERSAL_STRING 0x1Cu
+#define WGT_DER_BMP_STRING   0x1Eu
 #define WGT_DER_SEQUENCE     0x30u
 #define WGT_DER_SET          0x31u
 #define WGT_DER_CTX(n)       (0x80u | (n)) /* [n] IMPLICIT, primitive */
