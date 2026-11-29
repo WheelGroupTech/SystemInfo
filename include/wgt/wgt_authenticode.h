@@ -3,17 +3,19 @@
  * wgt_authenticode.h - embedded Authenticode signatures in PE images.
  *
  * wgt_authenticode_check finds the PKCS#7 SignedData in the certificate
- * table, hashes the image the way Authenticode does, and checks that hash
- * against the one recorded in the signature. It checks the signer's
- * messageDigest attribute against the signed content, verifies the
- * signer's signature with the signer certificate's key, and follows the
- * certificates carried in the signature from the signer up, verifying
- * each link.
+ * table and checks it and each signature nested in it. For each signature
+ * it hashes the image the way Authenticode does and compares that hash
+ * with the one recorded; checks the signer's messageDigest attribute
+ * against the signed content; verifies the signer's signature with the
+ * signer certificate's key; follows the certificates carried in the
+ * signature from the signer up, verifying each link; checks the
+ * timestamp (an RFC 3161 token or a PKCS#9 countersignature) the same
+ * way; and checks that each certificate was within its validity period
+ * when the signature was made.
  *
- * It does NOT decide trust: whether the chain's root is one the caller
- * trusts, validity periods, revocation, and timestamps are left to the
- * caller (root_name says where the chain ends). Nested signatures are
- * counted but not checked.
+ * It does NOT decide trust: whether a chain's root is one the caller
+ * trusts and revocation are left to the caller (root_name says where each
+ * chain ends).
  */
 #ifndef WGT_AUTHENTICODE_H
 #define WGT_AUTHENTICODE_H
@@ -27,71 +29,141 @@
 
 WGT_BEGIN_DECLS
 
-/* wgt_authenticode.flags */
-#define WGT_AC_SIGNED        0x01u /* the certificate table holds a PKCS#7 SignedData */
-#define WGT_AC_DIGEST_OK     0x02u /* the image hash equals the hash in the signature */
-#define WGT_AC_CONTENT_OK    0x04u /* the signer's messageDigest matches the signed content */
-#define WGT_AC_SIGNER_OK     0x08u /* the signer certificate's key verifies the signer's signature */
-#define WGT_AC_CHAIN_OK      0x10u /* each certificate from the signer up is signed by the
-                                      next, up to a self-issued one or one whose issuer
-                                      is not in the signature */
-#define WGT_AC_ROOT_INCLUDED 0x20u /* the chain ends at a self-issued certificate in the signature */
-#define WGT_AC_CODE_SIGNING  0x40u /* the signer certificate's extendedKeyUsage lists codeSigning */
-
 /* Largest signature blob read into memory. */
 #define WGT_AUTHENTICODE_MAX_SIG (16u * 1024u * 1024u)
 
 /* Longest display name kept, in bytes of UTF-8. */
 #define WGT_AC_NAME_MAX 128u
 
-typedef struct wgt_authenticode {
-    uint32_t flags;          /* WGT_AC_* */
-    uint32_t pe_flags;       /* WGT_PE_F_* from the image layout */
-    uint32_t entries;        /* WIN_CERTIFICATE entries in the table */
-    uint32_t signers;        /* SignerInfos in the first signature */
-    uint32_t nested;         /* nested signatures in the first signer's unsigned attributes */
-    uint32_t certs;          /* certificates carried in the first signature */
+/* Signatures checked per file: the primary one and up to 7 nested ones. */
+#define WGT_AC_MAX_SIGS 8u
+
+/* wgt_authenticode.flags */
+#define WGT_AC_SIGNED 0x01u /* the certificate table holds a PKCS#7 SignedData */
+
+/* wgt_ac_sig.flags */
+#define WGT_AC_DIGEST_OK    0x01u /* the image hash equals the hash in the signature */
+#define WGT_AC_CONTENT_OK   0x02u /* the signer's messageDigest matches the signed content */
+#define WGT_AC_TIME_FROM_TS 0x04u /* validity was judged at the timestamp's time, not "now" */
+
+/* wgt_ac_signer.flags */
+#define WGT_AC_S_SIG_OK        0x01u /* the certificate's key verifies the signature */
+#define WGT_AC_S_CHAIN_OK      0x02u /* each certificate from this one up is signed by
+                                        the next, up to a self-issued one or one whose
+                                        issuer is not carried */
+#define WGT_AC_S_ROOT_INCLUDED 0x04u /* the chain ends at a self-issued certificate */
+#define WGT_AC_S_VALID         0x08u /* every certificate in the chain was within its
+                                        validity period at the time checked */
+#define WGT_AC_S_EKU           0x10u /* the certificate's extendedKeyUsage lists the
+                                        purpose: code signing for a signer, time
+                                        stamping for a time-stamping authority */
+#define WGT_AC_S_BARE_DIGEST   0x20u /* SIG_OK, but the RSA signature holds the bare
+                                        digest without a DigestInfo. Accepted only for
+                                        PKCS#9 countersignatures, as old VeriSign and
+                                        Symantec authorities made them */
+
+/* wgt_ac_timestamp.kind */
+#define WGT_AC_TS_NONE    0u
+#define WGT_AC_TS_RFC3161 1u /* RFC 3161 token (Microsoft attribute 1.3.6.1.4.1.311.3.3.1) */
+#define WGT_AC_TS_PKCS9   2u /* PKCS#9 countersignature with a signingTime */
+
+/* wgt_ac_timestamp.flags */
+#define WGT_AC_TS_IMPRINT_OK 0x01u /* the timestamp's hash of the signature value matches */
+#define WGT_AC_TS_CONTENT_OK 0x02u /* RFC 3161: the authority's messageDigest matches the
+                                      TSTInfo; PKCS#9: the same as IMPRINT_OK */
+#define WGT_AC_TS_VERIFIED   0x04u /* IMPRINT_OK, CONTENT_OK, and the authority's
+                                      SIG_OK, CHAIN_OK, and VALID at the time given */
+
+/* One signer: of a signature, or the authority of its timestamp. */
+typedef struct wgt_ac_signer {
+    uint32_t flags; /* WGT_AC_S_* */
+
+    /*
+     * Why a flag is not set: WGT_E_BAD_SIGNATURE, WGT_E_NOT_FOUND (no
+     * certificate matches the signer), WGT_E_EXPIRED (validity), or
+     * WGT_E_UNSUPPORTED (an algorithm the providers do not offer, or not
+     * checked: no public-key provider, or no time to judge validity at).
+     * WGT_OK when the flag is set.
+     */
+    wgt_status status;       /* WGT_AC_S_SIG_OK */
+    wgt_status chain_status; /* WGT_AC_S_CHAIN_OK */
+    wgt_status time_status;  /* WGT_AC_S_VALID */
+    wgt_key_type key;        /* the certificate's key type */
+    uint32_t key_bits;       /* its RSA modulus or EC field size */
+    uint32_t chain_len;      /* certificates from this one up, each verified by the next */
+    size_t name_len;
+    size_t root_name_len;
+    size_t expired_name_len;
+    char name[WGT_AC_NAME_MAX];      /* certificate's display name, UTF-8, unterminated */
+    char root_name[WGT_AC_NAME_MAX]; /* where the chain ends: the last certificate's
+                                        subject when it is self-issued, else its issuer */
+    char expired_name[WGT_AC_NAME_MAX]; /* when time_status is WGT_E_EXPIRED, the subject
+                                           of the lowest certificate in the chain that was
+                                           outside its validity period */
+} wgt_ac_signer;
+
+typedef struct wgt_ac_timestamp {
+    uint32_t kind;     /* WGT_AC_TS_* */
+    uint32_t flags;    /* WGT_AC_TS_IMPRINT_OK, ... */
+    wgt_status status; /* WGT_OK when the timestamp parsed (time is then set);
+                          WGT_E_NOT_FOUND when there is none */
+    wgt_hash_alg alg;  /* hash of the signature value that the timestamp records */
+    int64_t time;      /* seconds since 1970-01-01T00:00:00Z */
+    wgt_ac_signer tsa; /* the time-stamping authority */
+} wgt_ac_timestamp;
+
+typedef struct wgt_ac_sig {
+    /*
+     * WGT_OK, or why this signature could not be checked: WGT_E_MALFORMED,
+     * WGT_E_UNSUPPORTED (an image hash the hash provider does not offer),
+     * WGT_E_IO. Fields parsed before a failure stay set.
+     */
+    wgt_status status;
+    uint32_t flags;          /* WGT_AC_DIGEST_OK, ... */
+    uint32_t signers;        /* SignerInfos; only the first is checked */
+    uint32_t certs;          /* certificates carried */
     wgt_hash_alg digest_alg; /* image hash algorithm named in the signature */
     wgt_hash_alg signer_alg; /* first signer's digest algorithm */
     uint32_t digest_len;     /* bytes in signed_digest and file_digest */
     uint8_t signed_digest[WGT_HASH_MAX_SIZE]; /* image hash recorded in the signature */
     uint8_t file_digest[WGT_HASH_MAX_SIZE];   /* image hash computed from the file */
+    wgt_ac_signer signer;
+    wgt_ac_timestamp ts;
+} wgt_ac_sig;
 
-    /*
-     * Why WGT_AC_SIGNER_OK or WGT_AC_CHAIN_OK is not set: WGT_E_BAD_SIGNATURE,
-     * WGT_E_NOT_FOUND (no certificate matches the signer), WGT_E_UNSUPPORTED
-     * (an algorithm the providers do not offer, or not checked), or a
-     * parse error. WGT_OK when the flag is set.
-     */
-    wgt_status signer_status;
-    wgt_status chain_status;
-    wgt_key_type signer_key;  /* signer certificate's key type */
-    uint32_t signer_key_bits; /* its RSA modulus or EC field size */
-    uint32_t chain_len;       /* certificates from the signer up, each verified by the next */
-    size_t signer_name_len;
-    size_t root_name_len;
-    char signer_name[WGT_AC_NAME_MAX]; /* signer certificate's display name, UTF-8, unterminated */
-    char root_name[WGT_AC_NAME_MAX];   /* where the chain ends: the last certificate's subject
-                                          when it is self-issued, else its issuer */
+typedef struct wgt_authenticode {
+    uint32_t flags;    /* WGT_AC_SIGNED */
+    uint32_t pe_flags; /* WGT_PE_F_* from the image layout */
+    uint32_t entries;  /* WIN_CERTIFICATE entries in the table */
+    uint32_t nested;   /* nested signatures in the primary signer's unsigned attributes */
+    uint32_t count;    /* entries of sig used: the primary, then nested ones in order */
+    wgt_ac_sig sig[WGT_AC_MAX_SIGS];
 } wgt_authenticode;
 
+typedef struct wgt_ac_params {
+    const wgt_hash_provider *hash;     /* required */
+    const wgt_pubkey_provider *pubkey; /* NULL: signers, chains, and timestamps are not
+                                          verified (their statuses stay WGT_E_UNSUPPORTED) */
+    bool have_now;                     /* false: validity is judged only at verified
+                                          timestamp times */
+    int64_t now; /* current time, seconds since 1970 UTC, for signatures without a
+                    verified timestamp */
+} wgt_ac_params;
+
 /*
- * Checks the embedded signature of the PE image r. An unsigned image
- * returns WGT_OK with flags 0. Fails with WGT_E_INVALID_ARG when r is not
- * a PE image, WGT_E_MALFORMED for a damaged certificate table or
- * signature, and WGT_E_UNSUPPORTED for a certificate type or hash the
- * provider does not offer. Fields parsed before a failure stay set.
- *
- * The return value covers the image hash checks. Signer and chain results
- * are in signer_status and chain_status; kp may be NULL to skip them.
+ * Checks the embedded signatures of the PE image r. An unsigned image
+ * returns WGT_OK with flags and count 0. Fails with WGT_E_INVALID_ARG when
+ * r is not a PE image, WGT_E_MALFORMED for a damaged certificate table,
+ * and WGT_E_UNSUPPORTED for a certificate type other than PKCS#7; count
+ * is then 0. Otherwise count is at least 1 and the result is
+ * sig[0].status, the primary signature's; WGT_AC_SIGNED is set when that
+ * signature parsed.
  *
  * Memory for the signature blob, a 64 KiB read buffer, hash states, and
  * verification scratch comes from a.
  */
 wgt_status wgt_authenticode_check(const wgt_reader *r, const wgt_alloc *a,
-                                  const wgt_hash_provider *hp,
-                                  const wgt_pubkey_provider *kp,
-                                  wgt_authenticode *out);
+                                  const wgt_ac_params *p, wgt_authenticode *out);
 
 WGT_END_DECLS
 

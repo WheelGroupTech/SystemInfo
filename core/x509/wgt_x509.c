@@ -24,6 +24,8 @@ static const uint8_t oid_pc[] = { 0x55, 0x1D, 0x24 };
 static const uint8_t oid_aki[] = { 0x55, 0x1D, 0x23 };
 static const uint8_t oid_eku[] = { 0x55, 0x1D, 0x25 };
 static const uint8_t oid_eku_any[] = { 0x55, 0x1D, 0x25, 0x00 };
+static const uint8_t oid_kp_time_stamping[] = { /* 1.3.6.1.5.5.7.3.8 */
+    0x2B, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x08 };
 static const uint8_t oid_kp_code_signing[] = { /* 1.3.6.1.5.5.7.3.3 */
     0x2B, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x03 };
 
@@ -141,6 +143,8 @@ static wgt_status ext_eku(wgt_span v, wgt_x509 *out)
         CHECK(wgt_der_expect(&body, WGT_DER_OID, &oid));
         if (OID_IS(&oid, oid_kp_code_signing))
             out->flags |= WGT_X509_F_EKU_CODE_SIGN;
+        else if (OID_IS(&oid, oid_kp_time_stamping))
+            out->flags |= WGT_X509_F_EKU_TIME_STAMP;
         else if (OID_IS(&oid, oid_eku_any))
             out->flags |= WGT_X509_F_EKU_ANY;
     }
@@ -321,6 +325,23 @@ wgt_status wgt_x509_check_issued(const wgt_x509 *cert, const wgt_x509 *issuer,
     CHECK(wgt_pubkey_parse(issuer->spki, &key));
     CHECK(wgt_hash_span(hp, a, hash, cert->tbs, digest, sizeof digest));
     return wgt_pubkey_verify(kp, a, &key, scheme, hash, digest, wgt_hash_size(hash), cert->sig);
+}
+
+wgt_status wgt_x509_valid_at(const wgt_x509 *cert, int64_t t)
+{
+    wgt_der_elem e;
+    wgt_span s;
+    int64_t from, to;
+
+    if (cert == NULL)
+        return WGT_E_INVALID_ARG;
+    s = cert->not_before;
+    CHECK(wgt_der_read(&s, &e));
+    CHECK(wgt_der_time(&e, &from));
+    s = cert->not_after;
+    CHECK(wgt_der_read(&s, &e));
+    CHECK(wgt_der_time(&e, &to));
+    return t >= from && t <= to ? WGT_OK : WGT_E_EXPIRED;
 }
 
 /* ---- Names -------------------------------------------------------------- */

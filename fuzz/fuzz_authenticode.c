@@ -37,39 +37,78 @@ static void fz_free(void *ctx, void *ptr, size_t size)
 
 static const wgt_alloc g_heap = { NULL, fz_alloc, fz_free };
 
+/* Flags and statuses of one signer must agree. */
+static void check_signer(const wgt_ac_signer *r, uint32_t certs)
+{
+    if (((r->flags & WGT_AC_S_SIG_OK) != 0) != (r->status == WGT_OK))
+        WGT_FUZZ_TRAP();
+    if (((r->flags & WGT_AC_S_CHAIN_OK) != 0) != (r->chain_status == WGT_OK))
+        WGT_FUZZ_TRAP();
+    if (((r->flags & WGT_AC_S_VALID) != 0) != (r->time_status == WGT_OK))
+        WGT_FUZZ_TRAP();
+    if ((r->flags & WGT_AC_S_ROOT_INCLUDED) && !(r->flags & WGT_AC_S_CHAIN_OK))
+        WGT_FUZZ_TRAP();
+    if ((r->flags & WGT_AC_S_CHAIN_OK) && (r->chain_len == 0 || r->chain_len > certs))
+        WGT_FUZZ_TRAP();
+    if (r->name_len > WGT_AC_NAME_MAX || r->root_name_len > WGT_AC_NAME_MAX ||
+        r->expired_name_len > WGT_AC_NAME_MAX)
+        WGT_FUZZ_TRAP();
+    if (r->expired_name_len != 0 && r->time_status != WGT_E_EXPIRED)
+        WGT_FUZZ_TRAP();
+    if ((r->flags & WGT_AC_S_BARE_DIGEST) && !(r->flags & WGT_AC_S_SIG_OK))
+        WGT_FUZZ_TRAP();
+}
+
 int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
 {
+    static wgt_authenticode ac;
+    const uint32_t ts_all = WGT_AC_TS_IMPRINT_OK | WGT_AC_TS_CONTENT_OK;
     wgt_mem_reader m;
     wgt_pe_image pe;
-    wgt_authenticode ac;
+    wgt_ac_params p;
     wgt_status st;
+    uint32_t i;
 
     wgt_mem_reader_init(&m, wgt_span_make(data, size));
     st = wgt_pe_parse(&m.reader, &pe);
     if (st == WGT_OK && pe.cert_size != 0 && pe.cert_off == 0)
         WGT_FUZZ_TRAP();
 
-    st = wgt_authenticode_check(&m.reader, &g_heap, wgt_soft_hash_provider(),
-                                wgt_soft_pubkey_provider(), &ac);
+    memset(&p, 0, sizeof p);
+    p.hash = wgt_soft_hash_provider();
+    p.pubkey = wgt_soft_pubkey_provider();
+    p.have_now = true;
+    p.now = 1767225600; /* 2026-01-01 */
+    st = wgt_authenticode_check(&m.reader, &g_heap, &p, &ac);
     if (g_live != 0)
         WGT_FUZZ_TRAP(); /* every allocation released, on every path */
-    if ((ac.flags & ~(uint32_t)WGT_AC_SIGNED) && !(ac.flags & WGT_AC_SIGNED))
+    if (ac.count > WGT_AC_MAX_SIGS || ac.count > ac.nested + 1)
         WGT_FUZZ_TRAP();
-    if (((ac.flags & WGT_AC_SIGNER_OK) != 0) != (ac.signer_status == WGT_OK))
+    if ((ac.flags & WGT_AC_SIGNED) ? ac.count == 0 || st != ac.sig[0].status : ac.count > 1)
         WGT_FUZZ_TRAP();
-    if (((ac.flags & WGT_AC_CHAIN_OK) != 0) != (ac.chain_status == WGT_OK))
-        WGT_FUZZ_TRAP();
-    if ((ac.flags & WGT_AC_ROOT_INCLUDED) && !(ac.flags & WGT_AC_CHAIN_OK))
-        WGT_FUZZ_TRAP();
-    if ((ac.flags & WGT_AC_CHAIN_OK) && (ac.chain_len == 0 || ac.chain_len > ac.certs))
-        WGT_FUZZ_TRAP();
-    if (ac.signer_name_len > WGT_AC_NAME_MAX || ac.root_name_len > WGT_AC_NAME_MAX)
-        WGT_FUZZ_TRAP();
-    if (ac.flags & WGT_AC_DIGEST_OK) {
-        if (st != WGT_OK && st != WGT_E_UNSUPPORTED)
+    for (i = 0; i < ac.count; i++) {
+        const wgt_ac_sig *g = &ac.sig[i];
+        if (g->flags & WGT_AC_DIGEST_OK) {
+            if (g->status != WGT_OK && g->status != WGT_E_UNSUPPORTED)
+                WGT_FUZZ_TRAP();
+            if (g->digest_len == 0 || g->digest_len != wgt_hash_size(g->digest_alg) ||
+                memcmp(g->file_digest, g->signed_digest, g->digest_len) != 0)
+                WGT_FUZZ_TRAP();
+        }
+        if (g->signers == 0)
+            continue; /* did not parse */
+        check_signer(&g->signer, g->certs);
+        check_signer(&g->ts.tsa, 0xFFFFFFFFu);
+        /* Only PKCS#9 countersignatures may use the bare-digest form. */
+        if (((g->signer.flags & WGT_AC_S_BARE_DIGEST) != 0) ||
+            ((g->ts.tsa.flags & WGT_AC_S_BARE_DIGEST) && g->ts.kind != WGT_AC_TS_PKCS9))
             WGT_FUZZ_TRAP();
-        if (ac.digest_len == 0 || ac.digest_len != wgt_hash_size(ac.digest_alg) ||
-            memcmp(ac.file_digest, ac.signed_digest, ac.digest_len) != 0)
+        if ((g->ts.kind == WGT_AC_TS_NONE) != (g->ts.status == WGT_E_NOT_FOUND))
+            WGT_FUZZ_TRAP();
+        if ((g->ts.flags & WGT_AC_TS_VERIFIED) &&
+            ((g->ts.flags & ts_all) != ts_all || !(g->ts.tsa.flags & WGT_AC_S_VALID)))
+            WGT_FUZZ_TRAP();
+        if ((g->flags & WGT_AC_TIME_FROM_TS) && !(g->ts.flags & WGT_AC_TS_VERIFIED))
             WGT_FUZZ_TRAP();
     }
     return 0;

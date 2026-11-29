@@ -14,6 +14,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 #include "wgt/wgt_authenticode.h"
 #include "wgt/wgt_detect.h"
@@ -29,7 +30,8 @@ typedef struct scan {
     bool sigs;
     uint64_t files, matched, errors;
     uint64_t sig_checked, sig_signed, sig_ok, sig_bad, sig_errors;
-    uint64_t signer_ok, signer_bad, signer_unchecked, chain_ok;
+    uint64_t signer_ok, signer_bad, signer_unchecked, chain_ok, valid, expired;
+    uint64_t ts_ok, ts_bad, ts_none, nested_checked, nested_ok;
 } scan;
 
 /* Writes s as a JSON string. Bytes that are not UTF-8 become U+FFFD;
@@ -143,10 +145,13 @@ static void print_bool(FILE *o, const char *key, bool v)
     fprintf(o, ",\"%s\":%s", key, v ? "true" : "false");
 }
 
-/* "key":true/false when the check ran to a verdict, else "key_error":"why". */
-static void print_verdict(FILE *o, const char *key, wgt_status st)
+/*
+ * "key":true/false when the check ran to a verdict (st is WGT_OK or fail,
+ * the failure that means "no"), else "key_error":"why".
+ */
+static void print_verdict(FILE *o, const char *key, wgt_status st, wgt_status fail)
 {
-    if (st == WGT_OK || st == WGT_E_BAD_SIGNATURE)
+    if (st == WGT_OK || st == fail)
         print_bool(o, key, st == WGT_OK);
     else
         fprintf(o, ",\"%s_error\":\"%s\"", key, wgt_status_name(st));
@@ -160,34 +165,124 @@ static void print_name(FILE *o, const char *key, const char *name, size_t len)
     (void)json_str(o, name, len);
 }
 
-/* Signer and chain results, for a signed file. */
-static void print_signer(scan *s, FILE *o, const wgt_authenticode *ac)
+/* Seconds since 1970 as "YYYY-MM-DDTHH:MM:SSZ" (civil_from_days, H. Hinnant). */
+static void print_time(FILE *o, const char *key, int64_t t)
 {
-    if (ac->signer_status == WGT_OK)
+    int64_t days = t >= 0 ? t / 86400 : -((-t + 86399) / 86400);
+    int64_t secs = t - days * 86400, z = days + 719468;
+    int64_t era = (z >= 0 ? z : z - 146096) / 146097;
+    int64_t doe = z - era * 146097;
+    int64_t yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    int64_t doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    int64_t mp = (5 * doy + 2) / 153;
+    int64_t d = doy - (153 * mp + 2) / 5 + 1, m = mp < 10 ? mp + 3 : mp - 9;
+    int64_t y = yoe + era * 400 + (m <= 2 ? 1 : 0);
+
+    fprintf(o, ",\"%s\":\"%04lld-%02lld-%02lldT%02lld:%02lld:%02lldZ\"", key, (long long)y,
+            (long long)m, (long long)d, (long long)(secs / 3600),
+            (long long)(secs / 60 % 60), (long long)(secs % 60));
+}
+
+/* A signer or time-stamping authority, its chain, and its validity. */
+static void print_signer(FILE *o, const wgt_ac_signer *r, const char *eku, const uint32_t *certs)
+{
+    print_verdict(o, "signer_ok", r->status, WGT_E_BAD_SIGNATURE);
+    if (r->status == WGT_E_NOT_FOUND || (r->status == WGT_E_UNSUPPORTED && r->name_len == 0))
+        return; /* no signer certificate, so nothing more to say */
+    if (r->flags & WGT_AC_S_BARE_DIGEST)
+        print_bool(o, "bare_digest", true);
+    print_name(o, "signer", r->name, r->name_len);
+    if (r->key == WGT_KEY_RSA || r->key == WGT_KEY_EC)
+        fprintf(o, ",\"signer_key\":\"%s-%lu\"", wgt_key_type_name(r->key),
+                (unsigned long)r->key_bits);
+    print_bool(o, eku, (r->flags & WGT_AC_S_EKU) != 0);
+    print_verdict(o, "chain_ok", r->chain_status, WGT_E_BAD_SIGNATURE);
+    fprintf(o, ",\"chain\":%lu", (unsigned long)r->chain_len);
+    if (certs != NULL)
+        fprintf(o, ",\"certs\":%lu", (unsigned long)*certs);
+    print_name(o, "root", r->root_name, r->root_name_len);
+    print_bool(o, "root_included", (r->flags & WGT_AC_S_ROOT_INCLUDED) != 0);
+    print_verdict(o, "valid", r->time_status, WGT_E_EXPIRED);
+    if (r->time_status == WGT_E_EXPIRED)
+        print_name(o, "expired_cert", r->expired_name, r->expired_name_len);
+}
+
+static void print_timestamp(FILE *o, const wgt_ac_timestamp *ts)
+{
+    fprintf(o, ",\"timestamp\":{\"kind\":\"%s\"",
+            ts->kind == WGT_AC_TS_RFC3161 ? "rfc3161" : "pkcs9");
+    if (WGT_FAILED(ts->status)) {
+        fprintf(o, ",\"error\":\"%s\"}", wgt_status_name(ts->status));
+        return;
+    }
+    print_time(o, "time", ts->time);
+    fprintf(o, ",\"alg\":\"%s\"", wgt_hash_name(ts->alg));
+    print_bool(o, "verified", (ts->flags & WGT_AC_TS_VERIFIED) != 0);
+    print_bool(o, "imprint_ok", (ts->flags & WGT_AC_TS_IMPRINT_OK) != 0);
+    print_bool(o, "content_ok", (ts->flags & WGT_AC_TS_CONTENT_OK) != 0);
+    print_signer(o, &ts->tsa, "time_stamping", NULL);
+    fputc('}', o);
+}
+
+/* The fields of one signature; the caller opens and closes the object. */
+static void print_sig(FILE *o, const wgt_ac_sig *g)
+{
+    bool ok = (g->flags & WGT_AC_DIGEST_OK) != 0;
+
+    fprintf(o, ",\"digest_alg\":\"%s\"", wgt_hash_name(g->digest_alg));
+    if (g->signer_alg != g->digest_alg)
+        fprintf(o, ",\"signer_alg\":\"%s\"", wgt_hash_name(g->signer_alg));
+    if (g->digest_len != 0) {
+        /* After an error the checks did not run: leave the verdicts
+         * out rather than report them as false. */
+        if (WGT_SUCCEEDED(g->status))
+            fprintf(o, ",\"digest_ok\":%s,\"content_ok\":%s", ok ? "true" : "false",
+                    (g->flags & WGT_AC_CONTENT_OK) ? "true" : "false");
+        print_hex(o, "digest", g->signed_digest, g->digest_len);
+        if (!ok && WGT_SUCCEEDED(g->status))
+            print_hex(o, "file_digest", g->file_digest, g->digest_len);
+    }
+    print_signer(o, &g->signer, "code_signing", &g->certs);
+    if (g->signer.time_status == WGT_OK || g->signer.time_status == WGT_E_EXPIRED)
+        fprintf(o, ",\"valid_at\":\"%s\"",
+                (g->flags & WGT_AC_TIME_FROM_TS) ? "timestamp" : "now");
+    if (g->ts.kind != WGT_AC_TS_NONE)
+        print_timestamp(o, &g->ts);
+    if (g->signers > 1)
+        fprintf(o, ",\"signers\":%lu", (unsigned long)g->signers);
+}
+
+/* True when the hashes, the signer, and its chain all check out. */
+static bool sig_verified(const wgt_ac_sig *g)
+{
+    const uint32_t s = WGT_AC_S_SIG_OK | WGT_AC_S_CHAIN_OK;
+    return WGT_SUCCEEDED(g->status) && (g->flags & WGT_AC_DIGEST_OK) &&
+           (g->flags & WGT_AC_CONTENT_OK) && (g->signer.flags & s) == s;
+}
+
+static void count_primary(scan *s, const wgt_ac_sig *g)
+{
+    if (g->signer.status == WGT_OK)
         s->signer_ok++;
-    else if (ac->signer_status == WGT_E_BAD_SIGNATURE)
+    else if (g->signer.status == WGT_E_BAD_SIGNATURE)
         s->signer_bad++;
     else
         s->signer_unchecked++;
-    if (ac->flags & WGT_AC_CHAIN_OK)
+    if (g->signer.flags & WGT_AC_S_CHAIN_OK)
         s->chain_ok++;
-
-    print_verdict(o, "signer_ok", ac->signer_status);
-    if (ac->signer_status == WGT_E_NOT_FOUND)
-        return; /* no signer certificate, so nothing more to say */
-    print_name(o, "signer", ac->signer_name, ac->signer_name_len);
-    if (ac->signer_key == WGT_KEY_RSA || ac->signer_key == WGT_KEY_EC)
-        fprintf(o, ",\"signer_key\":\"%s-%lu\"", wgt_key_type_name(ac->signer_key),
-                (unsigned long)ac->signer_key_bits);
-    print_bool(o, "code_signing", (ac->flags & WGT_AC_CODE_SIGNING) != 0);
-    print_verdict(o, "chain_ok", ac->chain_status);
-    fprintf(o, ",\"chain\":%lu,\"certs\":%lu", (unsigned long)ac->chain_len,
-            (unsigned long)ac->certs);
-    print_name(o, "root", ac->root_name, ac->root_name_len);
-    print_bool(o, "root_included", (ac->flags & WGT_AC_ROOT_INCLUDED) != 0);
+    if (g->signer.time_status == WGT_OK)
+        s->valid++;
+    else if (g->signer.time_status == WGT_E_EXPIRED)
+        s->expired++;
+    if (g->ts.kind == WGT_AC_TS_NONE)
+        s->ts_none++;
+    else if (g->ts.flags & WGT_AC_TS_VERIFIED)
+        s->ts_ok++;
+    else
+        s->ts_bad++;
 }
 
-/* Checks the embedded Authenticode signature and prints "authenticode":{...}. */
+/* Checks the embedded Authenticode signatures and prints "authenticode":{...}. */
 static void print_authenticode(scan *s, FILE *o, const wgt_reader *rd)
 {
     static const struct { uint32_t bit; const char *name; } k[] = {
@@ -196,39 +291,49 @@ static void print_authenticode(scan *s, FILE *o, const wgt_reader *rd)
         { WGT_PE_F_CERT_OVERLAP, "cert_table_overlaps_image" },
         { WGT_PE_F_SECT_PAST_END, "section_past_eof" },
     };
-    wgt_authenticode ac;
+    static wgt_authenticode ac; /* several KiB; the walk is single-threaded */
+    const wgt_ac_sig *g = &ac.sig[0], *n;
+    wgt_ac_params p;
     wgt_status st;
-    size_t i;
+    uint32_t i;
     bool first = true;
 
-    st = wgt_authenticode_check(rd, wgt_pal_heap(), wgt_soft_hash_provider(),
-                                wgt_soft_pubkey_provider(), &ac);
+    memset(&p, 0, sizeof p);
+    p.hash = wgt_soft_hash_provider();
+    p.pubkey = wgt_soft_pubkey_provider();
+    p.have_now = true;
+    p.now = (int64_t)time(NULL);
+    st = wgt_authenticode_check(rd, wgt_pal_heap(), &p, &ac);
     s->sig_checked++;
     fputs(",\"authenticode\":{", o);
     fprintf(o, "\"signed\":%s", (ac.flags & WGT_AC_SIGNED) ? "true" : "false");
     if (ac.flags & WGT_AC_SIGNED) {
         s->sig_signed++;
-        fprintf(o, ",\"digest_alg\":\"%s\"", wgt_hash_name(ac.digest_alg));
-        if (ac.signer_alg != ac.digest_alg)
-            fprintf(o, ",\"signer_alg\":\"%s\"", wgt_hash_name(ac.signer_alg));
-        if (ac.digest_len != 0) {
-            bool ok = (ac.flags & WGT_AC_DIGEST_OK) != 0;
-            /* After an error the checks did not run: leave the verdicts
-             * out rather than report them as false. */
-            if (WGT_SUCCEEDED(st))
-                fprintf(o, ",\"digest_ok\":%s,\"content_ok\":%s", ok ? "true" : "false",
-                        (ac.flags & WGT_AC_CONTENT_OK) ? "true" : "false");
-            print_hex(o, "digest", ac.signed_digest, ac.digest_len);
-            if (!ok && WGT_SUCCEEDED(st))
-                print_hex(o, "file_digest", ac.file_digest, ac.digest_len);
-            if (ok && (ac.flags & WGT_AC_CONTENT_OK))
+        if (g->digest_len != 0) {
+            if ((g->flags & WGT_AC_DIGEST_OK) && (g->flags & WGT_AC_CONTENT_OK))
                 s->sig_ok++;
             else if (WGT_SUCCEEDED(st))
                 s->sig_bad++;
         }
-        print_signer(s, o, &ac);
-        fprintf(o, ",\"signers\":%lu,\"nested\":%lu", (unsigned long)ac.signers,
-                (unsigned long)ac.nested);
+        count_primary(s, g);
+        print_sig(o, g);
+        fprintf(o, ",\"nested\":%lu", (unsigned long)ac.nested);
+        if (ac.count > 1) {
+            fputs(",\"nested_sigs\":[", o);
+            for (i = 1; i < ac.count; i++) {
+                n = &ac.sig[i];
+                s->nested_checked++;
+                if (sig_verified(n))
+                    s->nested_ok++;
+                fprintf(o, "%s{\"index\":%lu", i > 1 ? "," : "", (unsigned long)i);
+                if (n->signers != 0)
+                    print_sig(o, n);
+                if (WGT_FAILED(n->status))
+                    fprintf(o, ",\"error\":\"%s\"", wgt_status_name(n->status));
+                fputc('}', o);
+            }
+            fputc(']', o);
+        }
         if (ac.entries > 1)
             fprintf(o, ",\"entries\":%lu", (unsigned long)ac.entries);
     }
@@ -380,6 +485,14 @@ static int run(int argc, char **argv)
                 "%llu chains ok\n",
                 (unsigned long long)s.signer_ok, (unsigned long long)s.signer_bad,
                 (unsigned long long)s.signer_unchecked, (unsigned long long)s.chain_ok);
+        fprintf(stderr,
+                "wgtscan: timestamps: %llu verified, %llu not verified, %llu none; "
+                "%llu signers valid at their time, %llu expired\n",
+                (unsigned long long)s.ts_ok, (unsigned long long)s.ts_bad,
+                (unsigned long long)s.ts_none, (unsigned long long)s.valid,
+                (unsigned long long)s.expired);
+        fprintf(stderr, "wgtscan: nested signatures: %llu checked, %llu verified\n",
+                (unsigned long long)s.nested_checked, (unsigned long long)s.nested_ok);
     }
     return s.errors ? 1 : 0;
 }

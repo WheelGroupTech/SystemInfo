@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: MIT OR GPL-2.0-only
 using namespace System.Security.Cryptography
 using namespace System.Security.Cryptography.X509Certificates
+using namespace System.Security.Cryptography.Pkcs
 <#
 .SYNOPSIS
 Regenerates tests/data/fixtures.h: RSA test vectors and Authenticode-signed
@@ -16,6 +17,16 @@ by .NET:
               RSA-3072 intermediate (SHA-256), issued by a self-signed
               RSA-4096 root (SHA-384). All three certificates are included.
   ec_leaf     PE32+ signed with SHA-256 by a self-signed ECDSA P-256 leaf.
+  ts_nested   rsa_chain's image and signer, plus a nested SHA-1 signature
+              (signtool /as). The primary signature carries an RFC 3161
+              token and the nested one a PKCS#9 countersignature, both made
+              here with .NET by a time-stamping authority issued by the
+              root, at FX_TS_TIME.
+
+signtool can only timestamp through a network service, so the timestamps
+are added afterwards: the signature is decoded with SignedCms, the
+unsigned attributes are added, and the result is written back into the
+certificate table (which the image hash does not cover).
 
 Needs PowerShell 7 and signtool.exe from the Windows SDK.
 
@@ -53,6 +64,44 @@ function Emit-Bytes([string] $name, [byte[]] $b) {
 
 # ---- RSA verification vectors ---------------------------------------------
 
+function ConvertTo-BigInteger([byte[]] $be) {
+    $le = [byte[]]::new($be.Length + 1) # a zero top byte keeps it positive
+    for ($i = 0; $i -lt $be.Length; $i++) { $le[$i] = $be[$be.Length - 1 - $i] }
+    return [Numerics.BigInteger]::new($le)
+}
+
+function ConvertFrom-BigInteger([Numerics.BigInteger] $x, [int] $len) {
+    $b = $x.ToByteArray($true, $true)
+    $out = [byte[]]::new($len)
+    [Array]::Copy($b, 0, $out, $len - $b.Length, $b.Length)
+    return , $out
+}
+
+# PKCS#1 v1.5 type 1 padding around the bare digest, with no DigestInfo, as
+# old VeriSign and Symantec timestamp authorities signed. .NET will not make
+# these, so this is raw RSA with the private exponent.
+function New-BareSignature($rsa, [byte[]] $digest) {
+    $p = $rsa.ExportParameters($true)
+    $k = $p.Modulus.Length
+    $em = [byte[]]::new($k)
+    $em[1] = 0x01
+    for ($i = 2; $i -lt $k - $digest.Length - 1; $i++) { $em[$i] = 0xFF }
+    [Array]::Copy($digest, 0, $em, $k - $digest.Length, $digest.Length)
+    $s = [Numerics.BigInteger]::ModPow((ConvertTo-BigInteger $em), (ConvertTo-BigInteger $p.D),
+        (ConvertTo-BigInteger $p.Modulus))
+    return , (ConvertFrom-BigInteger $s $k)
+}
+
+# The digest inside a PKCS#1 v1.5 signature: the last bytes of the
+# public-key operation, whether or not a DigestInfo precedes them.
+function Get-SignedDigest($rsa, [byte[]] $sig, [int] $len) {
+    $p = $rsa.ExportParameters($false)
+    $m = [Numerics.BigInteger]::ModPow((ConvertTo-BigInteger $sig), (ConvertTo-BigInteger $p.Exponent),
+        (ConvertTo-BigInteger $p.Modulus))
+    $em = ConvertFrom-BigInteger $m $p.Modulus.Length
+    return , $em[($em.Length - $len)..($em.Length - 1)]
+}
+
 $hashes = @{
     SHA1   = @([HashAlgorithmName]::SHA1,   'WGT_HASH_SHA1')
     SHA256 = @([HashAlgorithmName]::SHA256, 'WGT_HASH_SHA256')
@@ -76,6 +125,15 @@ foreach ($v in $vectors) {
     Emit-Bytes "k_rsa${bits}_e" $p.Exponent
     Emit-Bytes "k_rsa${bits}_sig" $sig
     $rows += "    { $bits, $($h[1]), k_rsa${bits}_n, sizeof k_rsa${bits}_n, k_rsa${bits}_e, sizeof k_rsa${bits}_e, k_rsa${bits}_sig, sizeof k_rsa${bits}_sig },"
+    if ($bits -eq 2048) {
+        $sha1 = [SHA1]::HashData($msg)
+        $bare = New-BareSignature $rsa $sha1
+        if ([Convert]::ToHexString((Get-SignedDigest $rsa $bare 20)) -ne [Convert]::ToHexString($sha1)) {
+            throw 'bare signature does not round-trip'
+        }
+        Emit '/* k_rsa2048 key: the bare SHA-1 digest of "abc", without a DigestInfo. */'
+        Emit-Bytes 'k_rsa2048_bare_sha1_sig' $bare
+    }
     $rsa.Dispose()
 }
 Emit ''
@@ -100,7 +158,8 @@ Emit ''
 
 $now = [DateTimeOffset]::UtcNow.Date
 $serial = 0
-function New-Cert($subject, $key, $issuerCert, $issuerKey, $hash, [switch] $Ca, [switch] $CodeSigning) {
+function New-Cert($subject, $key, $issuerCert, $issuerKey, $hash, [switch] $Ca, [switch] $CodeSigning,
+                  [switch] $TimeStamping) {
     if ($key -is [RSA]) {
         $req = [CertificateRequest]::new($subject, $key, $hash, [RSASignaturePadding]::Pkcs1)
     } else {
@@ -114,10 +173,10 @@ function New-Cert($subject, $key, $issuerCert, $issuerKey, $hash, [switch] $Ca, 
         $req.CertificateExtensions.Add([X509BasicConstraintsExtension]::new($false, $false, 0, $true))
         $req.CertificateExtensions.Add([X509KeyUsageExtension]::new([X509KeyUsageFlags]::DigitalSignature, $true))
     }
-    if ($CodeSigning) {
+    if ($CodeSigning -or $TimeStamping) {
         $eku = [OidCollection]::new()
-        [void]$eku.Add([Oid]::new('1.3.6.1.5.5.7.3.3'))
-        $req.CertificateExtensions.Add([X509EnhancedKeyUsageExtension]::new($eku, $false))
+        [void]$eku.Add([Oid]::new($(if ($CodeSigning) { '1.3.6.1.5.5.7.3.3' } else { '1.3.6.1.5.5.7.3.8' })))
+        $req.CertificateExtensions.Add([X509EnhancedKeyUsageExtension]::new($eku, [bool]$TimeStamping))
     }
     $ski = [X509SubjectKeyIdentifierExtension]::new($req.PublicKey, $false)
     $req.CertificateExtensions.Add($ski)
@@ -178,7 +237,7 @@ function New-Image {
     return $img
 }
 
-function Sign-Image([string] $name, $leaf, [X509Certificate2[]] $extra) {
+function Sign-Image([string] $name, $leaf, [X509Certificate2[]] $extra, [switch] $Nested) {
     $pfx = Join-Path $work "$name.pfx"
     $pw = [Convert]::ToBase64String([RandomNumberGenerator]::GetBytes(18))
     # The issuers go in the PFX next to the leaf; signtool builds the chain
@@ -193,7 +252,81 @@ function Sign-Image([string] $name, $leaf, [X509Certificate2[]] $extra) {
     $signArgs += $file
     $log = & $SignTool @signArgs 2>&1
     if ($LASTEXITCODE -ne 0) { throw "signtool failed for ${name}:`n$($log -join "`n")" }
+    if ($Nested) {
+        $log = & $SignTool sign /as /fd sha1 /f $pfx /p $pw $file 2>&1
+        if ($LASTEXITCODE -ne 0) { throw "signtool /as failed for ${name}:`n$($log -join "`n")" }
+    }
     return [IO.File]::ReadAllBytes($file)
+}
+
+# ---- Timestamps ------------------------------------------------------------
+
+# The certificate table entry of a signed image: the security directory
+# entry's offset, the table's offset, and the PKCS#7 blob.
+function Get-SignatureBlob([byte[]] $img) {
+    $pe = [BitConverter]::ToInt32($img, 0x3C)
+    $magic = [BitConverter]::ToUInt16($img, $pe + 24)
+    $dd = $pe + 24 + $(if ($magic -eq 0x20B) { 112 } else { 96 }) + 4 * 8
+    $off = [BitConverter]::ToInt32($img, $dd)
+    $len = [BitConverter]::ToInt32($img, $off)
+    return @($dd, $off, [byte[]]$img[($off + 8)..($off + $len - 1)])
+}
+
+# Replaces the image's only WIN_CERTIFICATE (at the end of the file) with blob.
+function Set-SignatureBlob([byte[]] $img, [byte[]] $blob) {
+    $dd, $off, $old = Get-SignatureBlob $img
+    $len = 8 + $blob.Length
+    $pad = (8 - $len % 8) % 8
+    $ms = [IO.MemoryStream]::new()
+    $ms.Write($img, 0, $off)
+    $ms.Write([BitConverter]::GetBytes([int]$len), 0, 4)
+    $ms.Write([byte[]](0x00, 0x02, 0x02, 0x00), 0, 4) # WIN_CERT_REVISION_2_0, PKCS_SIGNED_DATA
+    $ms.Write($blob, 0, $blob.Length)
+    $ms.Write([byte[]]::new($pad), 0, $pad)
+    $new = $ms.ToArray()
+    [BitConverter]::GetBytes([int]($len + $pad)).CopyTo($new, $dd + 4)
+    return , $new
+}
+
+$oidSha1 = '1.3.14.3.2.26'
+$oidSha256 = '2.16.840.1.101.3.4.2.1'
+
+# An RFC 3161 token over sigValue, as a time-stamping authority would return it.
+function New-Rfc3161Token([byte[]] $sigValue, $tsa, [DateTimeOffset] $time) {
+    $imprint = [SHA256]::HashData($sigValue)
+    $info = [Rfc3161TimestampTokenInfo]::new([Oid]::new('1.3.6.1.4.1.311.97'), [Oid]::new($oidSha256),
+        $imprint, [byte[]](0x01, 0x02, 0x03), $time, $null, $false, $null, $null, $null)
+    $content = [ContentInfo]::new([Oid]::new('1.2.840.113549.1.9.16.1.4'), $info.Encode())
+    $cms = [SignedCms]::new($content, $false)
+    $signer = [CmsSigner]::new($tsa)
+    $signer.DigestAlgorithm = [Oid]::new($oidSha256)
+    $signer.IncludeOption = [X509IncludeOption]::EndCertOnly
+    $cms.ComputeSignature($signer)
+    return , $cms.Encode()
+}
+
+# Adds an RFC 3161 token to the primary signature and a PKCS#9
+# countersignature to the first nested one.
+function Add-Timestamps([byte[]] $img, $tsa, [DateTimeOffset] $time) {
+    $nestedOid = '1.3.6.1.4.1.311.2.4.1'
+    $dd, $off, $blob = Get-SignatureBlob $img
+    $cms = [SignedCms]::new()
+    $cms.Decode($blob)
+
+    $attr = $cms.SignerInfos[0].UnsignedAttributes | Where-Object { $_.Oid.Value -eq $nestedOid }
+    $nested = [SignedCms]::new()
+    $nested.Decode($attr.Values[0].RawData)
+    $counter = [CmsSigner]::new($tsa)
+    $counter.DigestAlgorithm = [Oid]::new($oidSha1)
+    $counter.IncludeOption = [X509IncludeOption]::EndCertOnly
+    [void]$counter.SignedAttributes.Add([Pkcs9SigningTime]::new($time.UtcDateTime))
+    $nested.SignerInfos[0].ComputeCounterSignature($counter)
+    $cms.SignerInfos[0].RemoveUnsignedAttribute($attr.Values[0])
+    $cms.SignerInfos[0].AddUnsignedAttribute([AsnEncodedData]::new($nestedOid, $nested.Encode()))
+
+    $token = New-Rfc3161Token $cms.SignerInfos[0].GetSignature() $tsa $time
+    $cms.SignerInfos[0].AddUnsignedAttribute([AsnEncodedData]::new('1.3.6.1.4.1.311.3.3.1', $token))
+    return , (Set-SignatureBlob $img $cms.Encode())
 }
 
 $rootKey = [RSA]::Create(4096)
@@ -205,6 +338,35 @@ $leaf = New-Cert "CN=SystemInfo T$([char]0xEB)st Signer, O=SystemInfo Tests" $le
 $leaf = [RSACertificateExtensions]::CopyWithPrivateKey($leaf, $leafKey)
 $rsaImage = Sign-Image 'rsa_chain' $leaf @($inter, $root)
 
+# A whole number of seconds, an hour after the certificates' notBefore.
+$tsTime = [DateTimeOffset]::new([DateTime]::SpecifyKind($now, 'Utc')).AddHours(1)
+$tsaKey = [RSA]::Create(2048)
+$tsa = New-Cert 'CN=SystemInfo Test TSA, O=SystemInfo Tests' $tsaKey $root $rootKey ([HashAlgorithmName]::SHA256) -TimeStamping
+$tsa = [RSACertificateExtensions]::CopyWithPrivateKey($tsa, $tsaKey)
+$tsImage = Sign-Image 'ts_nested' $leaf @($inter, $root) -Nested
+$tsImage = Add-Timestamps $tsImage $tsa $tsTime
+
+# The countersignature on the first nested signature, re-signed in the
+# bare-digest form, and where its signature value is in the image.
+$dd, $off, $blob = Get-SignatureBlob $tsImage
+$cms = [SignedCms]::new()
+$cms.Decode($blob)
+$attr = $cms.SignerInfos[0].UnsignedAttributes | Where-Object { $_.Oid.Value -eq '1.3.6.1.4.1.311.2.4.1' }
+$nested = [SignedCms]::new()
+$nested.Decode($attr.Values[0].RawData)
+$csSig = $nested.SignerInfos[0].CounterSignerInfos[0].GetSignature()
+$csDigest = Get-SignedDigest $tsaKey $csSig 20 # SHA-1, as Add-Timestamps chose
+$csBare = New-BareSignature $tsaKey $csDigest
+if ([Convert]::ToHexString((Get-SignedDigest $tsaKey $csBare 20)) -ne [Convert]::ToHexString($csDigest)) {
+    throw 'bare countersignature does not round-trip'
+}
+$hex = [Convert]::ToHexString($tsImage)
+$at = $hex.IndexOf([Convert]::ToHexString($csSig))
+if ($at -lt 0 -or ($at % 2) -ne 0 -or $hex.IndexOf([Convert]::ToHexString($csSig), $at + 2) -ge 0) {
+    throw 'countersignature value not found once in the image'
+}
+$csOff = $at / 2
+
 $ecKey = [ECDsa]::Create([ECCurve]::CreateFromFriendlyName('nistP256'))
 $ec = New-Cert 'CN=SystemInfo Test EC Signer, O=SystemInfo Tests' $ecKey $null $null ([HashAlgorithmName]::SHA256) -CodeSigning
 $ecImage = Sign-Image 'ec_leaf' $ec @()
@@ -212,6 +374,14 @@ $ecImage = Sign-Image 'ec_leaf' $ec @()
 Emit '/* Signed with signtool; see make-fixtures.ps1 for the chains. */'
 Emit-Bytes 'k_pe_rsa_chain' $rsaImage
 Emit-Bytes 'k_pe_ec_leaf' $ecImage
+Emit ''
+Emit '/* ts_nested: both timestamps are at FX_TS_TIME, by "SystemInfo Test TSA". */'
+Emit "#define FX_TS_TIME $($tsTime.ToUnixTimeSeconds())LL"
+Emit-Bytes 'k_pe_ts_nested' $tsImage
+Emit '/* The countersignature value in k_pe_ts_nested, and the same signature in'
+Emit '   the bare-digest form (no DigestInfo) that old authorities made. */'
+Emit "#define FX_TS_CS_SIG_OFF $($csOff)u"
+Emit-Bytes 'k_ts_cs_bare_sig' $csBare
 Emit ''
 Emit '/* The certificates, as signtool embedded them. */'
 Emit-Bytes 'k_cert_root' $root.RawData
@@ -225,6 +395,7 @@ $corpus = Join-Path (Split-Path -Parent (Split-Path -Parent $here)) 'fuzz/corpus
 $seeds = @{
     'authenticode/rsa_chain.bin' = $rsaImage
     'authenticode/ec_leaf.bin'   = $ecImage
+    'authenticode/ts_nested.bin' = $tsImage
     'x509/root.der'              = $root.RawData
     'x509/inter.der'             = $inter.RawData
     'x509/leaf.der'              = $leaf.RawData

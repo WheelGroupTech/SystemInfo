@@ -74,6 +74,17 @@ static void test_chain(void)
     WGT_CHECK_EQ(leaf.not_before.p[0], WGT_DER_UTC_TIME);
     WGT_CHECK_EQ(leaf.sig.len, 384); /* signed by the RSA-3072 intermediate */
 
+    /* Validity: the certificates start a day before FX_TS_TIME and last 20 years. */
+    WGT_CHECK(wgt_x509_valid_at(&leaf, FX_TS_TIME) == WGT_OK);
+    WGT_CHECK(wgt_x509_valid_at(&root, FX_TS_TIME) == WGT_OK);
+    WGT_CHECK(wgt_x509_valid_at(&leaf, FX_TS_TIME - 3 * 86400) == WGT_E_EXPIRED);
+    WGT_CHECK(wgt_x509_valid_at(&leaf, 4102444800LL) == WGT_E_EXPIRED); /* 2100 */
+    WGT_CHECK(wgt_x509_valid_at(NULL, 0) == WGT_E_INVALID_ARG);
+    memcpy(copy, k_cert_leaf, sizeof copy);
+    copy[(size_t)(leaf.not_after.p - k_cert_leaf) + 2 + 12] = 'X'; /* not "Z" */
+    WGT_CHECK(parse(copy, sizeof copy, &c));
+    WGT_CHECK(wgt_x509_valid_at(&c, FX_TS_TIME) == WGT_E_MALFORMED);
+
     WGT_CHECK(wgt_x509_sig_alg(leaf.sig_alg, &scheme, &hash) == WGT_OK);
     WGT_CHECK_EQ(scheme, WGT_SIG_RSA_PKCS1);
     WGT_CHECK_EQ(hash, WGT_HASH_SHA256);

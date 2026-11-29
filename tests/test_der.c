@@ -14,6 +14,73 @@ static wgt_status read1(const uint8_t *b, size_t n, wgt_der_elem *e, size_t *lef
     return st;
 }
 
+/* wgt_der_time on a string with the given tag; fails the test if t mismatches. */
+static wgt_status time1(uint8_t tag, const char *s, int64_t *t)
+{
+    wgt_der_elem e;
+
+    memset(&e, 0, sizeof e);
+    e.tag = tag;
+    e.value = wgt_span_make(s, strlen(s));
+    return wgt_der_time(&e, t);
+}
+
+static void test_time(void)
+{
+    static const struct {
+        uint8_t tag;
+        const char *s;
+        int64_t t;
+    } good[] = {
+        { WGT_DER_UTC_TIME, "700101000000Z", 0 },
+        { WGT_DER_UTC_TIME, "491231235959Z", 2524607999LL },   /* the last UTCTime year */
+        { WGT_DER_UTC_TIME, "500101000000Z", -631152000LL },   /* YY 50 is 1950 */
+        { WGT_DER_GENERALIZED_TIME, "20000229120000Z", 951825600LL }, /* leap by 400 */
+        { WGT_DER_GENERALIZED_TIME, "20240101000000.5Z", 1704067200LL },
+        { WGT_DER_GENERALIZED_TIME, "20240101000059.123Z", 1704067259LL },
+        { WGT_DER_GENERALIZED_TIME, "21000101000000Z", 4102444800LL },
+        { WGT_DER_GENERALIZED_TIME, "19691231235959Z", -1 },
+        { WGT_DER_GENERALIZED_TIME, "99991231235959Z", 253402300799LL },
+    };
+    static const struct {
+        uint8_t tag;
+        const char *s;
+    } bad[] = {
+        { WGT_DER_UTC_TIME, "7001010000Z" },          /* no seconds */
+        { WGT_DER_UTC_TIME, "700101000000" },         /* local time */
+        { WGT_DER_UTC_TIME, "700101000000+0000" },
+        { WGT_DER_UTC_TIME, "701301000000Z" },        /* month 13 */
+        { WGT_DER_UTC_TIME, "700132000000Z" },
+        { WGT_DER_UTC_TIME, "700431000000Z" },
+        { WGT_DER_UTC_TIME, "700101240000Z" },
+        { WGT_DER_UTC_TIME, "700101006000Z" },
+        { WGT_DER_UTC_TIME, "700101000060Z" },
+        { WGT_DER_UTC_TIME, "7a0101000000Z" },
+        { WGT_DER_GENERALIZED_TIME, "21000229000000Z" }, /* 2100 is not a leap year */
+        { WGT_DER_GENERALIZED_TIME, "20230229000000Z" },
+        { WGT_DER_GENERALIZED_TIME, "20240101000000.Z" },
+        { WGT_DER_GENERALIZED_TIME, "20240101000000,5Z" },
+        { WGT_DER_GENERALIZED_TIME, "20240101000000.5" },
+        { WGT_DER_GENERALIZED_TIME, "20240101000000.x5Z" },
+        { WGT_DER_GENERALIZED_TIME, "202401010000Z" },
+        { WGT_DER_OCTET_STRING, "20240101000000Z" },
+    };
+    wgt_der_elem e;
+    int64_t t;
+    size_t i;
+
+    for (i = 0; i < WGT_ARRAY_COUNT(good); i++) {
+        t = 12345;
+        WGT_CHECK(time1(good[i].tag, good[i].s, &t) == WGT_OK);
+        WGT_CHECK(t == good[i].t);
+    }
+    for (i = 0; i < WGT_ARRAY_COUNT(bad); i++)
+        WGT_CHECK(time1(bad[i].tag, bad[i].s, &t) == WGT_E_MALFORMED);
+    memset(&e, 0, sizeof e);
+    WGT_CHECK(wgt_der_time(NULL, &t) == WGT_E_INVALID_ARG);
+    WGT_CHECK(wgt_der_time(&e, NULL) == WGT_E_INVALID_ARG);
+}
+
 void test_der(void)
 {
     static const uint8_t seq[] = { 0x30, 0x06, 0x02, 0x01, 0x05, 0x06, 0x01, 0x2A, 0xFF };
@@ -86,4 +153,5 @@ void test_der(void)
     in = wgt_span_make(NULL, 0);
     WGT_CHECK(wgt_der_read(&in, &e) == WGT_E_TRUNCATED);
     WGT_CHECK(wgt_der_read(NULL, &e) == WGT_E_INVALID_ARG);
+    test_time();
 }

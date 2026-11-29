@@ -4,10 +4,10 @@ Tools for analyzing entire systems running Windows, Linux, macOS, the BSDs,
 and Solaris. The first tool, `wgtscan`, finds every executable file on a
 system and identifies its format. Signature verification is under way:
 `wgtscan -s` checks embedded Authenticode signatures of PE files: the image
-hash, the signer's RSA signature, and the certificate chain carried in the
-signature (see [Signatures](#signatures)). Trust roots, timestamps, ECDSA,
-Windows catalogs, Mach-O code signatures, and ELF signature schemes come
-next.
+hash, the signer's RSA signature, the certificate chain carried in the
+signature, the timestamp, validity periods, and nested signatures (see
+[Signatures](#signatures)). Trust roots, ECDSA, Windows catalogs, Mach-O
+code signatures, and ELF signature schemes come next.
 
 All analysis code is portable C11 in one common core that compiles unchanged
 in user space and in kernel space.
@@ -140,10 +140,12 @@ Java class files, WebAssembly.
 
 ## Signatures
 
-With `-s`, each PE file gets an `authenticode` object:
+With `-s`, each PE file gets an `authenticode` object. The primary
+signature's fields are in the object itself; signatures nested in it are
+in `nested_sigs`, with the same fields:
 
 ```json
-{"path":"C:\\Windows\\System32\\ntoskrnl.exe",...,"authenticode":{"signed":true,"digest_alg":"sha256","digest_ok":true,"content_ok":true,"digest":"4e50...7073","signer_ok":true,"signer":"Microsoft Windows","signer_key":"rsa-2048","code_signing":true,"chain_ok":true,"chain":2,"certs":2,"root":"Microsoft Root Certificate Authority 2010","root_included":false,"signers":1,"nested":1}}
+{"path":"C:\\Windows\\System32\\ntoskrnl.exe",...,"authenticode":{"signed":true,"digest_alg":"sha256","digest_ok":true,"content_ok":true,"digest":"4e50...7073","signer_ok":true,"signer":"Microsoft Windows","signer_key":"rsa-2048","code_signing":true,"chain_ok":true,"chain":2,"certs":2,"root":"Microsoft Root Certificate Authority 2010","root_included":false,"valid":true,"valid_at":"timestamp","timestamp":{"kind":"rfc3161","time":"2026-11-08T23:19:25Z","alg":"sha256","verified":true,"imprint_ok":true,"content_ok":true,"signer_ok":true,"signer":"Microsoft Time-Stamp Service","signer_key":"rsa-4096","time_stamping":true,"chain_ok":true,"chain":2,"root":"Microsoft Root Certificate Authority 2010","root_included":false,"valid":true},"nested":1,"nested_sigs":[{"index":1,"digest_alg":"sha256",...}]}}
 ```
 
 - `signed` means the certificate table holds a PKCS#7 SignedData. Files
@@ -165,11 +167,37 @@ With `-s`, each PE file gets an `authenticode` object:
   one whose issuer is not included. `chain` counts the certificates
   verified that way, `certs` those carried, and `root` names where the
   chain ends: the root itself, or the issuer of the last certificate.
-- A file whose `digest_ok`, `content_ok`, `signer_ok`, and `chain_ok` are
-  all true is unmodified since a key in that chain signed it. Whether to
-  trust `root` is not decided yet.
+- `valid`: every certificate in the chain was within its validity period
+  at `valid_at`: the time of the timestamp when it verifies, else the time
+  of the scan (`now`). This is how Windows judges it: a timestamped
+  signature stays valid after its certificates expire. When it is false,
+  `expired_cert` names the lowest certificate in the chain that was outside
+  its validity period. Often that is a cross-certificate, such as one issued
+  by Microsoft Code Verification Root for kernel-mode signing (these all
+  expired in 2021). Windows does not use such a certificate when its trusted
+  roots include the CA's own self-signed root, so it reports the file as
+  valid where this reports `"valid":false`.
+- `timestamp`: an RFC 3161 token (`"kind":"rfc3161"`) or an older PKCS#9
+  countersignature (`"pkcs9"`), from a time-stamping authority. `time` is
+  when it says the signature existed. `imprint_ok`: it covers this
+  signature (it records the hash of the signature value); `content_ok`:
+  the authority's `messageDigest` matches what it signed. The authority's
+  own `signer_ok`, `chain_ok`, and `valid` (at `time`) follow, with
+  `time_stamping` for its extended key usage. `verified` means all of
+  those hold. `"bare_digest":true` means the authority's RSA signature
+  holds the bare digest, without the DigestInfo that PKCS#1 requires.
+  Old VeriSign and Symantec authorities signed PKCS#9 countersignatures
+  this way, and Windows accepts it there, so this does too, but only for
+  PKCS#9 countersignatures.
+- A file whose `digest_ok`, `content_ok`, `signer_ok`, `chain_ok`, and
+  `valid` are all true is unmodified since a key in that chain signed it,
+  while that key's certificates were valid. Whether to trust `root` is not
+  decided yet.
 - `nested` counts nested signatures (for example a SHA-256 signature next
-  to an older SHA-1 one); they are not checked yet.
+  to an older SHA-1 one, or Microsoft's hardware-compatibility signature
+  next to a vendor's). The first 7 are checked like the primary one and
+  listed in `nested_sigs`; one that does not parse has only `index` and
+  `error`.
 - `pe_flags` reports layouts that are often used to hide data, such as
   `data_after_cert_table`.
 - `error` means the signature could not be checked (for example
@@ -178,9 +206,9 @@ With `-s`, each PE file gets an `authenticode` object:
 - Old files signed with MD5 are checked like any other (`"digest_alg":"md5"`),
   but MD5 collisions are practical, so a match there is weak evidence.
 
-**What this does not check yet:** whether the root is trusted, validity
-periods, revocation, timestamps (countersignatures), ECDSA and RSA-PSS
-signers, and nested signatures. Most roots are not embedded, so the last
+**What this does not check yet:** whether a root is trusted, revocation,
+ECDSA and RSA-PSS signers, and the lifetime-signing usage (with which
+Windows ignores the timestamp). Most roots are not embedded, so the last
 link (the root's signature on the top intermediate) is left to whoever
 supplies the trusted root.
 
@@ -201,6 +229,20 @@ verified as far as the certificates carried allow. In a random sample of
 Windows checked by embedded signature names the same signer; the other 30
 are also listed in a catalog, and Windows reports the catalog signer for
 them.
+
+On the same machine, 166,098 of the signed files have a timestamp that
+verifies (1,093 of them `bare_digest`), 4 have one that does not, and 67
+have none. All 40,671 nested signatures verify. 166,089 signers were valid
+at their time. Of the 80 that were not:
+- 52 have no timestamp, and their certificates have expired since.
+- 4 have a timestamp that could not be used: 2 come from an ECDSA
+  authority, and 2 from an authority whose chain ends in an expired
+  cross-certificate.
+- 20 were signed with certificates that had expired by the time of the
+  timestamp. `Get-AuthenticodeSignature` agrees for those it checks by
+  embedded signature.
+- 4 chain through cross-certificates that had expired by the time of the
+  timestamp.
 
 ## Status
 

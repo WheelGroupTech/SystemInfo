@@ -189,9 +189,12 @@ static bool digest_info_is(const uint8_t *t, size_t len, wgt_hash_alg alg,
     return wgt_memcmp(t, want, len) == 0;
 }
 
-/* EM = 0x00 || 0x01 || PS (0xFF, at least 8) || 0x00 || DigestInfo */
+/*
+ * EM = 0x00 || 0x01 || PS (0xFF, at least 8) || 0x00 || DigestInfo, or
+ * the bare digest in place of the DigestInfo when bare.
+ */
 static bool emsa_pkcs1_is(const uint8_t *em, size_t k, wgt_hash_alg alg,
-                          const uint8_t *digest, size_t dlen)
+                          const uint8_t *digest, size_t dlen, bool bare)
 {
     size_t i = 2;
 
@@ -202,12 +205,14 @@ static bool emsa_pkcs1_is(const uint8_t *em, size_t k, wgt_hash_alg alg,
     if (i - 2 < 8 || i == k || em[i] != 0x00)
         return false;
     i++;
+    if (bare)
+        return k - i == dlen && wgt_memcmp(em + i, digest, dlen) == 0;
     return digest_info_is(em + i, k - i, alg, digest, dlen, true) ||
            digest_info_is(em + i, k - i, alg, digest, dlen, false);
 }
 
 static wgt_status rsa_verify(rsa_scratch *s, const wgt_pubkey *key, wgt_hash_alg hash,
-                             const uint8_t *digest, size_t dlen, wgt_span sig)
+                             const uint8_t *digest, size_t dlen, wgt_span sig, bool bare)
 {
     size_t k = key->n.len, limbs, i;
     uint64_t e = 0;
@@ -256,7 +261,7 @@ static wgt_status rsa_verify(rsa_scratch *s, const wgt_pubkey *key, wgt_hash_alg
     mont_mul(s->acc, s->acc, s->rr, s->n, n0, s->t, limbs); /* leave Montgomery form */
 
     store_be(s->em, k, s->acc);
-    return emsa_pkcs1_is(s->em, k, hash, digest, dlen) ? WGT_OK : WGT_E_BAD_SIGNATURE;
+    return emsa_pkcs1_is(s->em, k, hash, digest, dlen, bare) ? WGT_OK : WGT_E_BAD_SIGNATURE;
 }
 
 /* ---- Provider ----------------------------------------------------------- */
@@ -269,8 +274,10 @@ static wgt_status soft_verify(void *ctx, void *scratch, const wgt_pubkey *key,
     if (scratch == NULL || key == NULL || digest == NULL ||
         digest_len != wgt_hash_size(hash) || digest_len == 0)
         return WGT_E_INVALID_ARG;
-    if (key->type == WGT_KEY_RSA && scheme == WGT_SIG_RSA_PKCS1)
-        return rsa_verify((rsa_scratch *)scratch, key, hash, digest, digest_len, sig);
+    if (key->type == WGT_KEY_RSA &&
+        (scheme == WGT_SIG_RSA_PKCS1 || scheme == WGT_SIG_RSA_PKCS1_BARE))
+        return rsa_verify((rsa_scratch *)scratch, key, hash, digest, digest_len, sig,
+                          scheme == WGT_SIG_RSA_PKCS1_BARE);
     if ((key->type == WGT_KEY_RSA && scheme == WGT_SIG_RSA_PSS) ||
         (key->type == WGT_KEY_EC && scheme == WGT_SIG_ECDSA))
         return WGT_E_UNSUPPORTED;

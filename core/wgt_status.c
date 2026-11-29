@@ -17,6 +17,7 @@ const char *wgt_status_name(wgt_status s)
     case WGT_E_BUFFER_TOO_SMALL: return "buffer_too_small";
     case WGT_E_NOT_REGULAR:      return "not_regular";
     case WGT_E_BAD_SIGNATURE:    return "bad_signature";
+    case WGT_E_EXPIRED:          return "expired";
     default:                    return "unknown_status";
     }
 }

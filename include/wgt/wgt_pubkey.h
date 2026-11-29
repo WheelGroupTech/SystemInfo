@@ -36,7 +36,14 @@ typedef enum wgt_sig_scheme {
     WGT_SIG_NONE = 0,
     WGT_SIG_RSA_PKCS1, /* RSASSA-PKCS1-v1_5 */
     WGT_SIG_RSA_PSS,
-    WGT_SIG_ECDSA      /* signature is a DER Ecdsa-Sig-Value */
+    WGT_SIG_ECDSA,     /* signature is a DER Ecdsa-Sig-Value */
+    /*
+     * PKCS#1 v1.5 type 1 padding around the bare digest, with no DigestInfo.
+     * Old timestamp authorities (VeriSign, Symantec) signed this way; it is
+     * what CNG verifies with a NULL BCRYPT_PKCS1_PADDING_INFO.pszAlgId.
+     * Callers use it only where Windows accepts it.
+     */
+    WGT_SIG_RSA_PKCS1_BARE
 } wgt_sig_scheme;
 
 /* Views into a SubjectPublicKeyInfo; nothing is copied. */

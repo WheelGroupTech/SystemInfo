@@ -239,12 +239,27 @@ static size_t build_image(uint8_t *img, bool signed_image, uint16_t cert_type)
     return IMG_CERT + total;
 }
 
-static wgt_status check(const uint8_t *img, size_t n, wgt_authenticode *ac)
+#define T_2100 4102444800LL /* 2100-01-01, after every test certificate expires */
+
+/* Checks img with both providers; validity at now when have_now. */
+static wgt_status check_at(const uint8_t *img, size_t n, wgt_authenticode *ac, bool have_now,
+                           int64_t now)
 {
     wgt_mem_reader m;
+    wgt_ac_params p;
+
+    memset(&p, 0, sizeof p);
+    p.hash = wgt_soft_hash_provider();
+    p.pubkey = wgt_soft_pubkey_provider();
+    p.have_now = have_now;
+    p.now = now;
     wgt_mem_reader_init(&m, wgt_span_make(img, n));
-    return wgt_authenticode_check(&m.reader, &wgt_test_heap, wgt_soft_hash_provider(),
-                                  wgt_soft_pubkey_provider(), ac);
+    return wgt_authenticode_check(&m.reader, &wgt_test_heap, &p, ac);
+}
+
+static wgt_status check(const uint8_t *img, size_t n, wgt_authenticode *ac)
+{
+    return check_at(img, n, ac, false, 0);
 }
 
 /* Offset of the last occurrence of pat in p[0..n), or 0. */
@@ -255,6 +270,16 @@ static size_t find_last(const uint8_t *p, size_t n, const void *pat, size_t len)
         if (memcmp(p + i, pat, len) == 0)
             at = i;
     return at;
+}
+
+/* Offset of the first occurrence of pat in p[0..n), or n. */
+static size_t find_first(const uint8_t *p, size_t n, const void *pat, size_t len)
+{
+    size_t i;
+    for (i = 0; i + len <= n; i++)
+        if (memcmp(p + i, pat, len) == 0)
+            return i;
+    return n;
 }
 
 static bool name_is(const char *buf, size_t len, const char *want)
@@ -308,62 +333,71 @@ static void test_pe_layout(uint8_t *img)
 
 static void test_signed(uint8_t *img)
 {
-    wgt_authenticode ac;
+    static wgt_authenticode ac;
+    const wgt_ac_sig *g = &ac.sig[0];
     size_t n = build_image(img, true, 2);
-    const uint32_t all = WGT_AC_SIGNED | WGT_AC_DIGEST_OK | WGT_AC_CONTENT_OK;
+    const uint32_t all = WGT_AC_DIGEST_OK | WGT_AC_CONTENT_OK;
 
     WGT_CHECK(check(img, n, &ac) == WGT_OK);
-    WGT_CHECK_EQ(ac.flags, all);
+    WGT_CHECK_EQ(ac.flags, WGT_AC_SIGNED);
+    WGT_CHECK_EQ(g->flags, all);
     WGT_CHECK_EQ(ac.pe_flags, 0);
     WGT_CHECK_EQ(ac.entries, 1);
-    WGT_CHECK_EQ(ac.signers, 1);
+    WGT_CHECK_EQ(g->signers, 1);
+    WGT_CHECK_EQ(g->certs, 1);                        /* a placeholder, not a certificate */
+    WGT_CHECK_EQ(g->signer.status, WGT_E_NOT_FOUND); /* so the signer is not found */
+    WGT_CHECK_EQ(g->signer.chain_status, WGT_E_NOT_FOUND);
+    WGT_CHECK_EQ(g->ts.kind, WGT_AC_TS_NONE);
+    WGT_CHECK_EQ(g->ts.status, WGT_E_NOT_FOUND);
+    WGT_CHECK_EQ(g->digest_alg, WGT_HASH_SHA256);
+    WGT_CHECK_EQ(g->signer_alg, WGT_HASH_SHA256);
+    WGT_CHECK_EQ(g->digest_len, 32);
+    WGT_CHECK(memcmp(g->file_digest, g->signed_digest, 32) == 0);
+
+    /* Two nested signatures, both empty ContentInfos that do not parse. */
     WGT_CHECK_EQ(ac.nested, 2);
-    WGT_CHECK_EQ(ac.certs, 1);                      /* a placeholder, not a certificate */
-    WGT_CHECK_EQ(ac.signer_status, WGT_E_NOT_FOUND); /* so the signer is not found */
-    WGT_CHECK_EQ(ac.chain_status, WGT_E_NOT_FOUND);
-    WGT_CHECK_EQ(ac.digest_alg, WGT_HASH_SHA256);
-    WGT_CHECK_EQ(ac.signer_alg, WGT_HASH_SHA256);
-    WGT_CHECK_EQ(ac.digest_len, 32);
-    WGT_CHECK(memcmp(ac.file_digest, ac.signed_digest, 32) == 0);
+    WGT_CHECK_EQ(ac.count, 3);
+    WGT_CHECK(WGT_FAILED(ac.sig[1].status) && WGT_FAILED(ac.sig[2].status));
+    WGT_CHECK_EQ(ac.sig[1].signers, 0);
+    WGT_CHECK_EQ(ac.sig[1].flags, 0);
 
     /* CheckSum is outside the hash. */
     put32le(img, IMG_CHECKSUM, 0xDEADBEEF);
     WGT_CHECK(check(img, n, &ac) == WGT_OK);
-    WGT_CHECK_EQ(ac.flags, all);
+    WGT_CHECK_EQ(g->flags, all);
 
     /* A changed byte in a section or the headers breaks only the image hash. */
     img[IMG_RAW + 0x100] ^= 1;
     WGT_CHECK(check(img, n, &ac) == WGT_OK);
-    WGT_CHECK_EQ(ac.flags, WGT_AC_SIGNED | WGT_AC_CONTENT_OK);
-    WGT_CHECK(memcmp(ac.file_digest, ac.signed_digest, 32) != 0);
+    WGT_CHECK_EQ(g->flags, WGT_AC_CONTENT_OK);
+    WGT_CHECK(memcmp(g->file_digest, g->signed_digest, 32) != 0);
     img[IMG_RAW + 0x100] ^= 1;
     img[IMG_PE + 22] ^= 0x20; /* Characteristics */
     WGT_CHECK(check(img, n, &ac) == WGT_OK);
-    WGT_CHECK_EQ(ac.flags, WGT_AC_SIGNED | WGT_AC_CONTENT_OK);
+    WGT_CHECK_EQ(g->flags, WGT_AC_CONTENT_OK);
     img[IMG_PE + 22] ^= 0x20;
 
     /* Changing the signed hash breaks both checks. */
     {
-        size_t i, at = 0;
-        for (i = IMG_CERT; i + 32 <= n; i++)
-            if (memcmp(img + i, ac.signed_digest, 32) == 0)
-                at = i;
-        WGT_CHECK(at != 0);
+        size_t at = find_last(img, n, g->signed_digest, 32);
+        WGT_CHECK(at > IMG_CERT);
         img[at] ^= 1;
         WGT_CHECK(check(img, n, &ac) == WGT_OK);
         WGT_CHECK_EQ(ac.flags, WGT_AC_SIGNED);
+        WGT_CHECK_EQ(g->flags, 0);
         img[at] ^= 1;
     }
 
     /* Data after the certificate table is reported but not hashed. */
     img[n] = 0xCC;
     WGT_CHECK(check(img, n + 1, &ac) == WGT_OK);
-    WGT_CHECK_EQ(ac.flags, all);
+    WGT_CHECK_EQ(g->flags, all);
     WGT_CHECK(ac.pe_flags & WGT_PE_F_CERT_NOT_END);
 
     /* A certificate table cut off by the end of the file. */
     WGT_CHECK(check(img, n - 8, &ac) == WGT_E_MALFORMED);
     WGT_CHECK(ac.pe_flags & WGT_PE_F_CERT_RANGE);
+    WGT_CHECK_EQ(ac.count, 0);
 
     /* A bad WIN_CERTIFICATE length. */
     put32le(img, IMG_CERT, 4);
@@ -371,56 +405,81 @@ static void test_signed(uint8_t *img)
     put32le(img, IMG_CERT, (uint32_t)(n - IMG_CERT + 1));
     WGT_CHECK(check(img, n, &ac) == WGT_E_MALFORMED);
 
-    /* A damaged ContentInfo. */
+    /* A damaged ContentInfo: counted, but not signed. */
     n = build_image(img, true, 2);
     img[IMG_CERT + 8] = 0x31;
     WGT_CHECK(check(img, n, &ac) == WGT_E_MALFORMED);
     WGT_CHECK_EQ(ac.flags, 0);
+    WGT_CHECK_EQ(ac.count, 1);
+    WGT_CHECK_EQ(g->status, WGT_E_MALFORMED);
 
     /* Certificate types other than PKCS_SIGNED_DATA. */
     n = build_image(img, true, 1);
     WGT_CHECK(check(img, n, &ac) == WGT_E_UNSUPPORTED);
+    WGT_CHECK_EQ(ac.count, 0);
 }
 
 /* signtool: RSA-2048 leaf <- RSA-3072 intermediate <- RSA-4096 root (not embedded). */
 static void test_rsa_chain(void)
 {
     static uint8_t img[sizeof k_pe_rsa_chain];
-    const uint32_t all = WGT_AC_SIGNED | WGT_AC_DIGEST_OK | WGT_AC_CONTENT_OK |
-                         WGT_AC_SIGNER_OK | WGT_AC_CHAIN_OK | WGT_AC_CODE_SIGNING;
+    static wgt_authenticode ac;
+    const wgt_ac_sig *g = &ac.sig[0];
+    const wgt_ac_signer *r = &g->signer;
+    const uint32_t all = WGT_AC_DIGEST_OK | WGT_AC_CONTENT_OK;
+    const uint32_t s_all = WGT_AC_S_SIG_OK | WGT_AC_S_CHAIN_OK | WGT_AC_S_EKU;
     wgt_mem_reader m;
-    wgt_authenticode ac;
+    wgt_ac_params p;
     size_t n = sizeof img, at;
 
     memcpy(img, k_pe_rsa_chain, n);
     WGT_CHECK(check(img, n, &ac) == WGT_OK);
-    WGT_CHECK_EQ(ac.flags, all);
-    WGT_CHECK_EQ(ac.digest_alg, WGT_HASH_SHA256);
-    WGT_CHECK_EQ(ac.signer_status, WGT_OK);
-    WGT_CHECK_EQ(ac.chain_status, WGT_OK);
-    WGT_CHECK_EQ(ac.certs, 2);
-    WGT_CHECK_EQ(ac.chain_len, 2);
-    WGT_CHECK_EQ(ac.signer_key, WGT_KEY_RSA);
-    WGT_CHECK_EQ(ac.signer_key_bits, 2048);
-    WGT_CHECK(name_is(ac.signer_name, ac.signer_name_len, "SystemInfo T\xC3\xABst Signer"));
-    WGT_CHECK(name_is(ac.root_name, ac.root_name_len, "SystemInfo Test Root"));
+    WGT_CHECK_EQ(ac.flags, WGT_AC_SIGNED);
+    WGT_CHECK_EQ(ac.count, 1);
+    WGT_CHECK_EQ(ac.nested, 0);
+    WGT_CHECK_EQ(g->flags, all);
+    WGT_CHECK_EQ(g->digest_alg, WGT_HASH_SHA256);
+    WGT_CHECK_EQ(r->flags, s_all);
+    WGT_CHECK_EQ(r->status, WGT_OK);
+    WGT_CHECK_EQ(r->chain_status, WGT_OK);
+    WGT_CHECK_EQ(r->time_status, WGT_E_UNSUPPORTED); /* no timestamp, no "now" */
+    WGT_CHECK_EQ(g->certs, 2);
+    WGT_CHECK_EQ(r->chain_len, 2);
+    WGT_CHECK_EQ(r->key, WGT_KEY_RSA);
+    WGT_CHECK_EQ(r->key_bits, 2048);
+    WGT_CHECK(name_is(r->name, r->name_len, "SystemInfo T\xC3\xABst Signer"));
+    WGT_CHECK(name_is(r->root_name, r->root_name_len, "SystemInfo Test Root"));
+    WGT_CHECK_EQ(g->ts.kind, WGT_AC_TS_NONE);
+
+    /* Without a timestamp, validity is judged at "now". */
+    WGT_CHECK(check_at(img, n, &ac, true, FX_TS_TIME) == WGT_OK);
+    WGT_CHECK_EQ(r->flags, s_all | WGT_AC_S_VALID);
+    WGT_CHECK_EQ(g->flags, all);
+    WGT_CHECK(check_at(img, n, &ac, true, T_2100) == WGT_OK);
+    WGT_CHECK_EQ(r->flags, s_all);
+    WGT_CHECK_EQ(r->time_status, WGT_E_EXPIRED);
+    WGT_CHECK(check_at(img, n, &ac, true, 0) == WGT_OK); /* not yet valid */
+    WGT_CHECK_EQ(r->time_status, WGT_E_EXPIRED);
 
     /* Without a public-key provider only the hashes are checked. */
+    memset(&p, 0, sizeof p);
+    p.hash = wgt_soft_hash_provider();
     wgt_mem_reader_init(&m, wgt_span_make(img, n));
-    WGT_CHECK(wgt_authenticode_check(&m.reader, &wgt_test_heap, wgt_soft_hash_provider(), NULL,
-                                     &ac) == WGT_OK);
-    WGT_CHECK_EQ(ac.flags, WGT_AC_SIGNED | WGT_AC_DIGEST_OK | WGT_AC_CONTENT_OK);
-    WGT_CHECK_EQ(ac.signer_status, WGT_E_UNSUPPORTED);
-    WGT_CHECK_EQ(ac.chain_status, WGT_E_UNSUPPORTED);
-    WGT_CHECK_EQ(ac.certs, 2);
+    WGT_CHECK(wgt_authenticode_check(&m.reader, &wgt_test_heap, &p, &ac) == WGT_OK);
+    WGT_CHECK_EQ(g->flags, all);
+    WGT_CHECK_EQ(r->flags, 0);
+    WGT_CHECK_EQ(r->status, WGT_E_UNSUPPORTED);
+    WGT_CHECK_EQ(r->chain_status, WGT_E_UNSUPPORTED);
+    WGT_CHECK_EQ(g->certs, 2);
 
     /* The signer's signature: the last 256-byte OCTET STRING in the file. */
     at = find_last(img, n, "\x04\x82\x01\x00", 4);
     WGT_CHECK(at > IMG_CERT);
     img[at + 100] ^= 1;
     WGT_CHECK(check(img, n, &ac) == WGT_OK);
-    WGT_CHECK_EQ(ac.flags, all & ~WGT_AC_SIGNER_OK);
-    WGT_CHECK_EQ(ac.signer_status, WGT_E_BAD_SIGNATURE);
+    WGT_CHECK_EQ(g->flags, all);
+    WGT_CHECK_EQ(r->flags, s_all & ~WGT_AC_S_SIG_OK);
+    WGT_CHECK_EQ(r->status, WGT_E_BAD_SIGNATURE);
     img[at + 100] ^= 1;
 
     /*
@@ -432,8 +491,8 @@ static void test_rsa_chain(void)
     WGT_CHECK(at > IMG_CERT);
     img[at + 100] ^= 1;
     WGT_CHECK(check(img, n, &ac) == WGT_OK);
-    WGT_CHECK_EQ(ac.flags, all);
-    WGT_CHECK_EQ(ac.chain_len, 2);
+    WGT_CHECK_EQ(r->flags, s_all);
+    WGT_CHECK_EQ(r->chain_len, 2);
     img[at + 100] ^= 1;
 
     /* The leaf's signature (by the RSA-3072 intermediate): the first link fails. */
@@ -441,10 +500,10 @@ static void test_rsa_chain(void)
     WGT_CHECK(at > IMG_CERT);
     img[at + 100] ^= 1;
     WGT_CHECK(check(img, n, &ac) == WGT_OK);
-    WGT_CHECK_EQ(ac.flags, all & ~WGT_AC_CHAIN_OK);
-    WGT_CHECK_EQ(ac.chain_status, WGT_E_BAD_SIGNATURE);
-    WGT_CHECK_EQ(ac.chain_len, 1);
-    WGT_CHECK(name_is(ac.root_name, ac.root_name_len, "SystemInfo Test Intermediate"));
+    WGT_CHECK_EQ(r->flags, s_all & ~WGT_AC_S_CHAIN_OK);
+    WGT_CHECK_EQ(r->chain_status, WGT_E_BAD_SIGNATURE);
+    WGT_CHECK_EQ(r->chain_len, 1);
+    WGT_CHECK(name_is(r->root_name, r->root_name_len, "SystemInfo Test Intermediate"));
     img[at + 100] ^= 1;
 
     /* The messageDigest attribute: signed content and signer signature both break. */
@@ -452,13 +511,15 @@ static void test_rsa_chain(void)
     WGT_CHECK(at > IMG_CERT);
     img[at + 13] ^= 1;
     WGT_CHECK(check(img, n, &ac) == WGT_OK);
-    WGT_CHECK_EQ(ac.flags, all & ~(WGT_AC_CONTENT_OK | WGT_AC_SIGNER_OK));
+    WGT_CHECK_EQ(g->flags, WGT_AC_DIGEST_OK);
+    WGT_CHECK_EQ(r->flags, s_all & ~WGT_AC_S_SIG_OK);
     img[at + 13] ^= 1;
 
     /* An image byte: only the image hash breaks. */
     img[0x410] ^= 1;
     WGT_CHECK(check(img, n, &ac) == WGT_OK);
-    WGT_CHECK_EQ(ac.flags, all & ~WGT_AC_DIGEST_OK);
+    WGT_CHECK_EQ(g->flags, WGT_AC_CONTENT_OK);
+    WGT_CHECK_EQ(r->flags, s_all);
     img[0x410] ^= 1;
 
     /* The signer's serial number: no certificate matches the signer. */
@@ -466,50 +527,209 @@ static void test_rsa_chain(void)
     WGT_CHECK(at > IMG_CERT);
     img[at + 4] = 9;
     WGT_CHECK(check(img, n, &ac) == WGT_OK);
-    WGT_CHECK_EQ(ac.flags, WGT_AC_SIGNED | WGT_AC_DIGEST_OK | WGT_AC_CONTENT_OK);
-    WGT_CHECK_EQ(ac.signer_status, WGT_E_NOT_FOUND);
-    WGT_CHECK_EQ(ac.signer_name_len, 0);
+    WGT_CHECK_EQ(g->flags, all);
+    WGT_CHECK_EQ(r->flags, 0);
+    WGT_CHECK_EQ(r->status, WGT_E_NOT_FOUND);
+    WGT_CHECK_EQ(r->name_len, 0);
     WGT_CHECK_EQ(wgt_test_live_allocs(), 0);
 }
 
 /* signtool with a self-signed ECDSA P-256 leaf: the signer is not checked yet. */
 static void test_ec_leaf(void)
 {
-    wgt_authenticode ac;
+    static wgt_authenticode ac;
+    const wgt_ac_signer *r = &ac.sig[0].signer;
 
     WGT_CHECK(check(k_pe_ec_leaf, sizeof k_pe_ec_leaf, &ac) == WGT_OK);
-    WGT_CHECK_EQ(ac.flags, WGT_AC_SIGNED | WGT_AC_DIGEST_OK | WGT_AC_CONTENT_OK |
-                               WGT_AC_CHAIN_OK | WGT_AC_ROOT_INCLUDED | WGT_AC_CODE_SIGNING);
-    WGT_CHECK_EQ(ac.signer_status, WGT_E_UNSUPPORTED);
-    WGT_CHECK_EQ(ac.signer_key, WGT_KEY_EC);
-    WGT_CHECK_EQ(ac.signer_key_bits, 256);
-    WGT_CHECK_EQ(ac.certs, 1);
-    WGT_CHECK_EQ(ac.chain_len, 1);
-    WGT_CHECK(name_is(ac.signer_name, ac.signer_name_len, "SystemInfo Test EC Signer"));
-    WGT_CHECK(name_is(ac.root_name, ac.root_name_len, "SystemInfo Test EC Signer"));
+    WGT_CHECK_EQ(ac.sig[0].flags, WGT_AC_DIGEST_OK | WGT_AC_CONTENT_OK);
+    WGT_CHECK_EQ(r->flags, WGT_AC_S_CHAIN_OK | WGT_AC_S_ROOT_INCLUDED | WGT_AC_S_EKU);
+    WGT_CHECK_EQ(r->status, WGT_E_UNSUPPORTED);
+    WGT_CHECK_EQ(r->key, WGT_KEY_EC);
+    WGT_CHECK_EQ(r->key_bits, 256);
+    WGT_CHECK_EQ(ac.sig[0].certs, 1);
+    WGT_CHECK_EQ(r->chain_len, 1);
+    WGT_CHECK(name_is(r->name, r->name_len, "SystemInfo Test EC Signer"));
+    WGT_CHECK(name_is(r->root_name, r->root_name_len, "SystemInfo Test EC Signer"));
+}
+
+/*
+ * rsa_chain's signer with an RFC 3161 timestamp, plus a nested SHA-1
+ * signature with a PKCS#9 countersignature; both timestamps are by
+ * "SystemInfo Test TSA" (issued by the root, not embedded) at FX_TS_TIME.
+ */
+static void test_ts_nested(void)
+{
+    static uint8_t img[sizeof k_pe_ts_nested];
+    static wgt_authenticode ac;
+    const wgt_ac_sig *g = &ac.sig[0], *nst = &ac.sig[1];
+    const uint32_t all = WGT_AC_DIGEST_OK | WGT_AC_CONTENT_OK | WGT_AC_TIME_FROM_TS;
+    const uint32_t s_all = WGT_AC_S_SIG_OK | WGT_AC_S_CHAIN_OK | WGT_AC_S_VALID | WGT_AC_S_EKU;
+    const uint32_t ts_all = WGT_AC_TS_IMPRINT_OK | WGT_AC_TS_CONTENT_OK | WGT_AC_TS_VERIFIED;
+    size_t n = sizeof img, at;
+
+    memcpy(img, k_pe_ts_nested, n);
+
+    /* In 2100 the certificates have expired, but were valid when timestamped. */
+    WGT_CHECK(check_at(img, n, &ac, true, T_2100) == WGT_OK);
+    WGT_CHECK_EQ(ac.flags, WGT_AC_SIGNED);
+    WGT_CHECK_EQ(ac.nested, 1);
+    WGT_CHECK_EQ(ac.count, 2);
+
+    WGT_CHECK_EQ(g->status, WGT_OK);
+    WGT_CHECK_EQ(g->flags, all);
+    WGT_CHECK_EQ(g->digest_alg, WGT_HASH_SHA256);
+    WGT_CHECK_EQ(g->signer.flags, s_all);
+    WGT_CHECK_EQ(g->signer.chain_len, 2);
+    WGT_CHECK(name_is(g->signer.name, g->signer.name_len, "SystemInfo T\xC3\xABst Signer"));
+    WGT_CHECK_EQ(g->ts.kind, WGT_AC_TS_RFC3161);
+    WGT_CHECK_EQ(g->ts.status, WGT_OK);
+    WGT_CHECK_EQ(g->ts.flags, ts_all);
+    WGT_CHECK_EQ(g->ts.alg, WGT_HASH_SHA256);
+    WGT_CHECK(g->ts.time == FX_TS_TIME);
+    WGT_CHECK_EQ(g->ts.tsa.flags, s_all);
+    WGT_CHECK_EQ(g->ts.tsa.chain_len, 1);
+    WGT_CHECK_EQ(g->ts.tsa.key_bits, 2048);
+    WGT_CHECK(name_is(g->ts.tsa.name, g->ts.tsa.name_len, "SystemInfo Test TSA"));
+    WGT_CHECK(name_is(g->ts.tsa.root_name, g->ts.tsa.root_name_len, "SystemInfo Test Root"));
+
+    WGT_CHECK_EQ(nst->status, WGT_OK);
+    WGT_CHECK_EQ(nst->flags, all);
+    WGT_CHECK_EQ(nst->digest_alg, WGT_HASH_SHA1);
+    WGT_CHECK_EQ(nst->signer_alg, WGT_HASH_SHA1);
+    WGT_CHECK_EQ(nst->signer.flags, s_all);
+    WGT_CHECK(memcmp(nst->file_digest, nst->signed_digest, 20) == 0);
+    WGT_CHECK_EQ(nst->ts.kind, WGT_AC_TS_PKCS9);
+    WGT_CHECK_EQ(nst->ts.status, WGT_OK);
+    WGT_CHECK_EQ(nst->ts.flags, ts_all);
+    WGT_CHECK_EQ(nst->ts.alg, WGT_HASH_SHA1);
+    WGT_CHECK(nst->ts.time == FX_TS_TIME);
+    WGT_CHECK_EQ(nst->ts.tsa.flags, s_all);
+    WGT_CHECK(name_is(nst->ts.tsa.name, nst->ts.tsa.name_len, "SystemInfo Test TSA"));
+
+    /* "now" is not used when the timestamps verify. */
+    WGT_CHECK(check(img, n, &ac) == WGT_OK);
+    WGT_CHECK_EQ(g->flags, all);
+    WGT_CHECK_EQ(g->signer.flags, s_all);
+    WGT_CHECK_EQ(nst->signer.flags, s_all);
+
+    /* An image byte breaks both image hashes and nothing else. */
+    img[0x410] ^= 1;
+    WGT_CHECK(check_at(img, n, &ac, true, T_2100) == WGT_OK);
+    WGT_CHECK_EQ(g->flags, all & ~WGT_AC_DIGEST_OK);
+    WGT_CHECK_EQ(nst->flags, all & ~WGT_AC_DIGEST_OK);
+    WGT_CHECK_EQ(g->ts.flags, ts_all);
+    img[0x410] ^= 1;
+
+    /*
+     * The TSTInfo's genTime (the only GeneralizedTime: every certificate
+     * here ends before 2050): the token's messageDigest no longer matches,
+     * so the timestamp does not verify and validity falls back to "now".
+     */
+    at = find_last(img, n, "\x18\x0F", 2);
+    WGT_CHECK(at > IMG_CERT);
+    img[at + 2 + 13] ^= 1; /* the last digit of the seconds */
+    WGT_CHECK(check_at(img, n, &ac, true, T_2100) == WGT_OK);
+    WGT_CHECK_EQ(g->ts.status, WGT_OK);
+    WGT_CHECK_EQ(g->ts.flags, WGT_AC_TS_IMPRINT_OK);
+    WGT_CHECK(g->ts.time == FX_TS_TIME + 1);
+    WGT_CHECK_EQ(g->ts.tsa.flags, s_all); /* its signature covers only the attributes */
+    WGT_CHECK_EQ(g->flags, all & ~WGT_AC_TIME_FROM_TS);
+    WGT_CHECK_EQ(g->signer.flags, s_all & ~WGT_AC_S_VALID);
+    WGT_CHECK_EQ(g->signer.time_status, WGT_E_EXPIRED);
+    WGT_CHECK(name_is(g->signer.expired_name, g->signer.expired_name_len,
+                      "SystemInfo T\xC3\xABst Signer")); /* the lowest that expired */
+    WGT_CHECK_EQ(nst->flags, all); /* the nested signature has its own timestamp */
+    WGT_CHECK(check_at(img, n, &ac, true, FX_TS_TIME) == WGT_OK);
+    WGT_CHECK_EQ(g->signer.flags, s_all); /* valid "now" */
+    img[at + 2 + 13] ^= 1;
+
+    /*
+     * The countersignature's messageDigest (the last SHA-1 messageDigest:
+     * the nested signer's own comes first): the imprint and the
+     * authority's signature over its attributes both break.
+     */
+    at = find_last(img, n, "\x2A\x86\x48\x86\xF7\x0D\x01\x09\x04\x31\x16\x04\x14", 13);
+    WGT_CHECK(at > IMG_CERT);
+    img[at + 13] ^= 1;
+    WGT_CHECK(check_at(img, n, &ac, true, T_2100) == WGT_OK);
+    WGT_CHECK_EQ(g->flags, all);
+    WGT_CHECK_EQ(nst->ts.flags, 0);
+    WGT_CHECK_EQ(nst->ts.tsa.status, WGT_E_BAD_SIGNATURE);
+    WGT_CHECK_EQ(nst->flags, all & ~WGT_AC_TIME_FROM_TS);
+    WGT_CHECK_EQ(nst->signer.time_status, WGT_E_EXPIRED);
+    img[at + 13] ^= 1;
+
+    /*
+     * The countersignature re-signed with the bare digest in place of a
+     * DigestInfo, as old VeriSign and Symantec authorities signed:
+     * accepted, and reported. One changed bit still fails.
+     */
+    WGT_CHECK(FX_TS_CS_SIG_OFF + sizeof k_ts_cs_bare_sig <= n);
+    if (FX_TS_CS_SIG_OFF + sizeof k_ts_cs_bare_sig > n)
+        return;
+    WGT_CHECK_EQ(nst->ts.tsa.flags & WGT_AC_S_BARE_DIGEST, 0);
+    memcpy(img + FX_TS_CS_SIG_OFF, k_ts_cs_bare_sig, sizeof k_ts_cs_bare_sig);
+    WGT_CHECK(check_at(img, n, &ac, true, T_2100) == WGT_OK);
+    WGT_CHECK_EQ(g->flags, all);
+    WGT_CHECK_EQ(g->ts.flags, ts_all);
+    WGT_CHECK_EQ(nst->flags, all);
+    WGT_CHECK_EQ(nst->ts.flags, ts_all);
+    WGT_CHECK_EQ(nst->ts.tsa.flags, s_all | WGT_AC_S_BARE_DIGEST);
+    img[FX_TS_CS_SIG_OFF + 100] ^= 1;
+    WGT_CHECK(check_at(img, n, &ac, true, T_2100) == WGT_OK);
+    WGT_CHECK_EQ(nst->ts.tsa.status, WGT_E_BAD_SIGNATURE);
+    WGT_CHECK_EQ(nst->ts.tsa.flags & (WGT_AC_S_SIG_OK | WGT_AC_S_BARE_DIGEST), 0);
+    memcpy(img, k_pe_ts_nested, n);
+
+    /*
+     * The primary signer's signature, the first 256-byte OCTET STRING
+     * (certificate signatures are BIT STRINGs; the nested signature and
+     * the timestamps follow it): the imprint covers it too, so the
+     * timestamp no longer applies.
+     */
+    at = find_first(img + IMG_CERT, n - IMG_CERT, "\x04\x82\x01\x00", 4) + IMG_CERT;
+    WGT_CHECK(at + 100 < n);
+    if (at + 100 >= n)
+        return;
+    img[at + 100] ^= 1;
+    WGT_CHECK(check_at(img, n, &ac, true, T_2100) == WGT_OK);
+    WGT_CHECK_EQ(g->signer.status, WGT_E_BAD_SIGNATURE);
+    WGT_CHECK_EQ(g->ts.flags, WGT_AC_TS_CONTENT_OK);
+    WGT_CHECK_EQ(g->flags, WGT_AC_DIGEST_OK | WGT_AC_CONTENT_OK);
+    WGT_CHECK_EQ(nst->flags, all);
+    img[at + 100] ^= 1;
+    WGT_CHECK_EQ(wgt_test_live_allocs(), 0);
 }
 
 void test_authenticode(void)
 {
     static uint8_t img[IMG_CAP];
-    wgt_authenticode ac;
+    static wgt_authenticode ac;
+    wgt_mem_reader m;
+    wgt_ac_params p;
     size_t n;
 
     test_pe_layout(img);
     test_signed(img);
     test_rsa_chain();
     test_ec_leaf();
+    test_ts_nested();
 
     /* Unsigned image: no error, no flags. */
     n = build_image(img, false, 2);
     WGT_CHECK(check(img, n, &ac) == WGT_OK);
     WGT_CHECK_EQ(ac.flags, 0);
     WGT_CHECK_EQ(ac.entries, 0);
+    WGT_CHECK_EQ(ac.count, 0);
 
     /* Not a PE image, and bad arguments. */
     WGT_CHECK(check((const uint8_t *)"#!/bin/sh\n", 10, &ac) == WGT_E_INVALID_ARG);
-    WGT_CHECK(wgt_authenticode_check(NULL, &wgt_test_heap, wgt_soft_hash_provider(),
-                                     wgt_soft_pubkey_provider(), &ac) == WGT_E_INVALID_ARG);
+    memset(&p, 0, sizeof p);
+    wgt_mem_reader_init(&m, wgt_span_make(img, n));
+    WGT_CHECK(wgt_authenticode_check(&m.reader, &wgt_test_heap, &p, &ac) == WGT_E_INVALID_ARG);
+    WGT_CHECK(wgt_authenticode_check(&m.reader, &wgt_test_heap, NULL, &ac) == WGT_E_INVALID_ARG);
+    p.hash = wgt_soft_hash_provider();
+    WGT_CHECK(wgt_authenticode_check(NULL, &wgt_test_heap, &p, &ac) == WGT_E_INVALID_ARG);
     WGT_CHECK(check(img, n, NULL) == WGT_E_INVALID_ARG);
 
     WGT_CHECK_EQ(wgt_test_live_allocs(), 0);

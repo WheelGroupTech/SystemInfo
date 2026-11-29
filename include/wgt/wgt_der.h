@@ -63,6 +63,15 @@ bool wgt_der_peek(wgt_span in, uint8_t tag);
 /* True when e is an OBJECT IDENTIFIER whose contents equal oid[0..len). */
 bool wgt_der_oid_is(const wgt_der_elem *e, const uint8_t *oid, size_t len);
 
+/*
+ * Converts a UTCTime (YYMMDDHHMMSSZ; YY below 50 is 20YY, as RFC 5280
+ * says) or GeneralizedTime (YYYYMMDDHHMMSS[.fraction]Z) to seconds since
+ * 1970-01-01T00:00:00Z; earlier times are negative. A fraction of a second
+ * is dropped. Fails with WGT_E_MALFORMED for any other form (local time,
+ * offsets, missing seconds) or an impossible date.
+ */
+wgt_status wgt_der_time(const wgt_der_elem *e, int64_t *secs);
+
 WGT_END_DECLS
 
 #endif /* WGT_DER_H */

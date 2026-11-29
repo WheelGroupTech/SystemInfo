@@ -30,6 +30,7 @@ WGT_BEGIN_DECLS
 #define WGT_X509_F_EKU_ANY        0x0040u /* extendedKeyUsage lists anyExtendedKeyUsage */
 #define WGT_X509_F_SELF_ISSUED    0x0080u /* subject and issuer are the same bytes */
 #define WGT_X509_F_UNKNOWN_CRIT   0x0100u /* a critical extension not decoded here */
+#define WGT_X509_F_EKU_TIME_STAMP 0x0200u /* extendedKeyUsage lists id-kp-timeStamping */
 
 typedef struct wgt_x509 {
     wgt_span whole;        /* the Certificate */
@@ -74,6 +75,13 @@ wgt_status wgt_x509_sig_alg(wgt_span alg_id, wgt_sig_scheme *scheme, wgt_hash_al
 wgt_status wgt_x509_check_issued(const wgt_x509 *cert, const wgt_x509 *issuer,
                                  const wgt_hash_provider *hp,
                                  const wgt_pubkey_provider *kp, const wgt_alloc *a);
+
+/*
+ * Checks that t (seconds since 1970, UTC) is within the validity period,
+ * both ends included. Returns WGT_OK, WGT_E_EXPIRED (before notBefore or
+ * after notAfter), or WGT_E_MALFORMED for a Time wgt_der_time rejects.
+ */
+wgt_status wgt_x509_valid_at(const wgt_x509 *cert, int64_t t);
 
 /*
  * Writes a short display name for a Name as UTF-8: its first commonName,

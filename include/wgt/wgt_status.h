@@ -27,6 +27,7 @@ typedef int32_t wgt_status;
 #define WGT_E_BUFFER_TOO_SMALL   (-10) /* output buffer cannot hold the result */
 #define WGT_E_NOT_REGULAR        (-11) /* path is not a regular file */
 #define WGT_E_BAD_SIGNATURE      (-12) /* a well-formed signature does not verify */
+#define WGT_E_EXPIRED            (-13) /* outside a validity period (expired or not yet valid) */
 
 #define WGT_SUCCEEDED(s) ((s) >= 0)
 #define WGT_FAILED(s)    ((s) < 0)

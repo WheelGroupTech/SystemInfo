@@ -176,6 +176,45 @@ static void test_rsa_vectors(void)
     }
 }
 
+/* The bare-digest form, with no DigestInfo, verifies only as that scheme. */
+static void test_rsa_bare(void)
+{
+    static uint8_t sig[sizeof k_rsa2048_bare_sha1_sig];
+    wgt_span s = wgt_span_make(k_rsa2048_bare_sha1_sig, sizeof k_rsa2048_bare_sha1_sig);
+    uint8_t d[WGT_HASH_MAX_SIZE];
+    const fx_rsa *v = NULL;
+    wgt_pubkey key;
+    size_t i;
+
+    for (i = 0; i < WGT_ARRAY_COUNT(k_rsa_vectors); i++)
+        if (k_rsa_vectors[i].bits == 2048)
+            v = &k_rsa_vectors[i];
+    WGT_CHECK(v != NULL);
+    if (v == NULL)
+        return;
+    memset(&key, 0, sizeof key);
+    key.type = WGT_KEY_RSA;
+    key.n = wgt_span_make(v->n, v->n_len);
+    key.e = wgt_span_make(v->e, v->e_len);
+    key.bits = v->bits;
+
+    digest_abc(WGT_HASH_SHA1, d);
+    WGT_CHECK(verify(&key, WGT_SIG_RSA_PKCS1_BARE, WGT_HASH_SHA1, d, s) == WGT_OK);
+    WGT_CHECK(verify(&key, WGT_SIG_RSA_PKCS1, WGT_HASH_SHA1, d, s) == WGT_E_BAD_SIGNATURE);
+    d[19] ^= 1;
+    WGT_CHECK(verify(&key, WGT_SIG_RSA_PKCS1_BARE, WGT_HASH_SHA1, d, s) == WGT_E_BAD_SIGNATURE);
+    d[19] ^= 1;
+    memcpy(sig, k_rsa2048_bare_sha1_sig, sizeof sig);
+    sig[sizeof sig - 1] ^= 1;
+    WGT_CHECK(verify(&key, WGT_SIG_RSA_PKCS1_BARE, WGT_HASH_SHA1, d,
+                     wgt_span_make(sig, sizeof sig)) == WGT_E_BAD_SIGNATURE);
+
+    /* An ordinary signature, with its DigestInfo, is not in the bare form. */
+    digest_abc(v->hash, d);
+    WGT_CHECK(verify(&key, WGT_SIG_RSA_PKCS1_BARE, v->hash, d,
+                     wgt_span_make(v->sig, v->sig_len)) == WGT_E_BAD_SIGNATURE);
+}
+
 static void test_rsa_limits(void)
 {
     static uint8_t big[1100];
@@ -287,6 +326,7 @@ static void test_spki(void)
 void test_pubkey(void)
 {
     test_rsa_vectors();
+    test_rsa_bare();
     test_rsa_limits();
     test_spki();
     WGT_CHECK_EQ(wgt_test_live_allocs(), 0);
