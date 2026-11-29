@@ -159,7 +159,7 @@ Emit ''
 $now = [DateTimeOffset]::UtcNow.Date
 $serial = 0
 function New-Cert($subject, $key, $issuerCert, $issuerKey, $hash, [switch] $Ca, [switch] $CodeSigning,
-                  [switch] $TimeStamping) {
+                  [switch] $TimeStamping, $NotBefore = $now.AddDays(-1), $NotAfter = $null) {
     if ($key -is [RSA]) {
         $req = [CertificateRequest]::new($subject, $key, $hash, [RSASignaturePadding]::Pkcs1)
     } else {
@@ -189,9 +189,11 @@ function New-Cert($subject, $key, $issuerCert, $issuerKey, $hash, [switch] $Ca, 
         } else {
             $gen = [X509SignatureGenerator]::CreateForECDsa($issuerKey)
         }
-        $c = $req.Create($issuerCert.SubjectName, $gen, $now.AddDays(-1), $now.AddYears(20), $sn)
+        $end = if ($NotAfter) { $NotAfter } else { $now.AddYears(20) }
+        $c = $req.Create($issuerCert.SubjectName, $gen, $NotBefore, $end, $sn)
     } else {
-        $c = $req.CreateSelfSigned($now.AddDays(-1), $now.AddYears(30))
+        $end = if ($NotAfter) { $NotAfter } else { $now.AddYears(30) }
+        $c = $req.CreateSelfSigned($NotBefore, $end)
     }
     return $c
 }
@@ -367,6 +369,28 @@ if ($at -lt 0 -or ($at % 2) -ne 0 -or $hex.IndexOf([Convert]::ToHexString($csSig
 }
 $csOff = $at / 2
 
+# A cross-certificate for the root's key, issued by another root and
+# expired a day before the others begin, as Microsoft's kernel-mode
+# cross-certificates did. signtool leaves the root out of rsa_chain; this
+# image adds the cross-certificate.
+$oldKey = [RSA]::Create(2048)
+$oldRoot = New-Cert 'CN=SystemInfo Old Root, O=SystemInfo Tests' $oldKey $null $null ([HashAlgorithmName]::SHA256) -Ca -NotBefore $now.AddYears(-5)
+$cross = New-Cert $root.SubjectName $rootKey $oldRoot $oldKey ([HashAlgorithmName]::SHA256) -Ca -NotBefore $now.AddYears(-5) -NotAfter $now.AddDays(-2)
+$dd, $off, $blob = Get-SignatureBlob $rsaImage
+$cms = [SignedCms]::new()
+$cms.Decode($blob)
+$cms.AddCertificate([X509Certificate2]::new($cross.RawData))
+$crossImage = Set-SignatureBlob $rsaImage $cms.Encode()
+
+# A second cross-certificate from the old root, still valid. Trusting the
+# expired one and the old root then gives two paths, as with Sectigo's
+# UTN-USERFirst-Object: the expired anchor, or this one up to the old root.
+$cross2 = New-Cert $root.SubjectName $rootKey $oldRoot $oldKey ([HashAlgorithmName]::SHA256) -Ca -NotBefore $now.AddYears(-5)
+$cms = [SignedCms]::new()
+$cms.Decode($blob)
+$cms.AddCertificate([X509Certificate2]::new($cross2.RawData))
+$cross2Image = Set-SignatureBlob $rsaImage $cms.Encode()
+
 $ecKey = [ECDsa]::Create([ECCurve]::CreateFromFriendlyName('nistP256'))
 $ec = New-Cert 'CN=SystemInfo Test EC Signer, O=SystemInfo Tests' $ecKey $null $null ([HashAlgorithmName]::SHA256) -CodeSigning
 $ecImage = Sign-Image 'ec_leaf' $ec @()
@@ -383,10 +407,20 @@ Emit '   the bare-digest form (no DigestInfo) that old authorities made. */'
 Emit "#define FX_TS_CS_SIG_OFF $($csOff)u"
 Emit-Bytes 'k_ts_cs_bare_sig' $csBare
 Emit ''
+Emit '/* rsa_chain plus an expired cross-certificate for the root, issued by'
+Emit '   "SystemInfo Old Root". */'
+Emit-Bytes 'k_pe_cross' $crossImage
+Emit '/* rsa_chain plus a valid cross-certificate from "SystemInfo Old Root". */'
+Emit-Bytes 'k_pe_cross_valid' $cross2Image
+Emit ''
 Emit '/* The certificates, as signtool embedded them. */'
 Emit-Bytes 'k_cert_root' $root.RawData
 Emit-Bytes 'k_cert_inter' $inter.RawData
 Emit-Bytes 'k_cert_leaf' $leaf.RawData
+Emit-Bytes 'k_cert_tsa' $tsa.RawData
+Emit-Bytes 'k_cert_old_root' $oldRoot.RawData
+Emit-Bytes 'k_cert_cross' $cross.RawData
+Emit-Bytes 'k_cert_ec' $ec.RawData
 
 Remove-Item -Recurse -Force $work
 
@@ -396,6 +430,8 @@ $seeds = @{
     'authenticode/rsa_chain.bin' = $rsaImage
     'authenticode/ec_leaf.bin'   = $ecImage
     'authenticode/ts_nested.bin' = $tsImage
+    'authenticode/cross.bin'     = $crossImage
+    'authenticode/cross_valid.bin' = $cross2Image
     'x509/root.der'              = $root.RawData
     'x509/inter.der'             = $inter.RawData
     'x509/leaf.der'              = $leaf.RawData

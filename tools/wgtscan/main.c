@@ -2,7 +2,7 @@
 /*
  * wgtscan - find executable files and report their formats as JSON lines.
  *
- *   wgtscan [-a] [-s] [-x] PATH...
+ *   wgtscan [-a] [-s [-T] [-t FILE]...] [-x] PATH...
  */
 #if defined(_WIN32)
 #  ifndef WIN32_LEAN_AND_MEAN
@@ -23,6 +23,7 @@
 #include "wgt/wgt_soft_hash.h"
 #include "wgt/wgt_soft_pubkey.h"
 #include "wgt/wgt_text.h"
+#include "roots.h"
 #include "walk.h"
 
 typedef struct scan {
@@ -31,7 +32,8 @@ typedef struct scan {
     uint64_t files, matched, errors;
     uint64_t sig_checked, sig_signed, sig_ok, sig_bad, sig_errors;
     uint64_t signer_ok, signer_bad, signer_unchecked, chain_ok, valid, expired;
-    uint64_t ts_ok, ts_bad, ts_none, nested_checked, nested_ok;
+    uint64_t ts_ok, ts_bad, ts_none, nested_checked, nested_ok, trusted, untrusted;
+    const wgt_trust_store *trust; /* NULL: trust is not checked */
 } scan;
 
 /* Writes s as a JSON string. Bytes that are not UTF-8 become U+FFFD;
@@ -202,6 +204,8 @@ static void print_signer(FILE *o, const wgt_ac_signer *r, const char *eku, const
         fprintf(o, ",\"certs\":%lu", (unsigned long)*certs);
     print_name(o, "root", r->root_name, r->root_name_len);
     print_bool(o, "root_included", (r->flags & WGT_AC_S_ROOT_INCLUDED) != 0);
+    if (r->trust_status == WGT_OK || r->trust_status == WGT_E_NOT_FOUND)
+        print_bool(o, "trusted", r->trust_status == WGT_OK);
     print_verdict(o, "valid", r->time_status, WGT_E_EXPIRED);
     if (r->time_status == WGT_E_EXPIRED)
         print_name(o, "expired_cert", r->expired_name, r->expired_name_len);
@@ -270,6 +274,10 @@ static void count_primary(scan *s, const wgt_ac_sig *g)
         s->signer_unchecked++;
     if (g->signer.flags & WGT_AC_S_CHAIN_OK)
         s->chain_ok++;
+    if (g->signer.trust_status == WGT_OK)
+        s->trusted++;
+    else if (s->trust != NULL)
+        s->untrusted++;
     if (g->signer.time_status == WGT_OK)
         s->valid++;
     else if (g->signer.time_status == WGT_E_EXPIRED)
@@ -303,6 +311,7 @@ static void print_authenticode(scan *s, FILE *o, const wgt_reader *rd)
     p.pubkey = wgt_soft_pubkey_provider();
     p.have_now = true;
     p.now = (int64_t)time(NULL);
+    p.trust = s->trust;
     st = wgt_authenticode_check(rd, wgt_pal_heap(), &p, &ac);
     s->sig_checked++;
     fputs(",\"authenticode\":{", o);
@@ -425,27 +434,70 @@ static void on_entry(void *ctx, const char *path, const walk_entry *e)
 
 static void usage(void)
 {
-    fputs("usage: wgtscan [-a] [-s] [-x] PATH...\n"
+    fputs("usage: wgtscan [-a] [-s [-T] [-t FILE]...] [-x] PATH...\n"
           "  Walks each PATH and prints one JSON object per executable file.\n"
-          "  -a  also report files whose format is not recognised\n"
-          "  -s  check embedded Authenticode signatures of PE files (reads whole files)\n"
-          "  -x  stay on the filesystem of each PATH (Unix)\n",
+          "  -a       also report files whose format is not recognised\n"
+          "  -s       check embedded Authenticode signatures of PE files (reads whole\n"
+          "           files), trusting the system's root certificates (Windows)\n"
+          "  -t FILE  also trust the certificates in FILE (PEM or DER)\n"
+          "  -T       do not trust the system's root certificates\n"
+          "  -x       stay on the filesystem of each PATH (Unix)\n",
           stderr);
+}
+
+/*
+ * Loads the certificates to trust: the system's unless no_system, then
+ * each -t FILE. Returns false after reporting a file that fails.
+ */
+static bool load_roots(roots *rt, bool no_system, int argc, char **argv)
+{
+    size_t added = 0, total = 0;
+    wgt_status st;
+    int i;
+
+    if (!no_system) {
+        st = roots_load_system(rt, &added);
+        if (WGT_FAILED(st) && st != WGT_E_UNSUPPORTED)
+            fprintf(stderr, "wgtscan: system root certificates: %s\n", wgt_status_name(st));
+        total += added;
+    }
+    for (i = 1; i + 1 < argc; i++) {
+        if (strcmp(argv[i], "-t") != 0)
+            continue;
+        st = roots_load_file(rt, argv[++i], &added);
+        if (WGT_FAILED(st)) {
+            fprintf(stderr, "wgtscan: %s: %s\n", argv[i], wgt_status_name(st));
+            return false;
+        }
+        total += added;
+    }
+    (void)roots_store(rt);
+    if (rt->count != 0)
+        fprintf(stderr, "wgtscan: trusting %llu certificates (%llu unusable)\n",
+                (unsigned long long)total, (unsigned long long)rt->bad);
+    return true;
 }
 
 static int run(int argc, char **argv)
 {
     scan s;
     walk_opts opts;
+    roots rt;
     int i, npaths = 0;
+    bool no_system = false;
 
     memset(&s, 0, sizeof s);
     memset(&opts, 0, sizeof opts);
+    memset(&rt, 0, sizeof rt);
     for (i = 1; i < argc; i++) {
         if (strcmp(argv[i], "-a") == 0)
             s.all = true;
         else if (strcmp(argv[i], "-s") == 0)
             s.sigs = true;
+        else if (strcmp(argv[i], "-T") == 0)
+            no_system = true;
+        else if (strcmp(argv[i], "-t") == 0 && i + 1 < argc)
+            i++;
         else if (strcmp(argv[i], "-x") == 0)
             opts.one_filesystem = true;
         else if (strcmp(argv[i], "-h") == 0 || strcmp(argv[i], "--help") == 0) {
@@ -456,8 +508,19 @@ static int run(int argc, char **argv)
             return 2;
         }
     }
+    if (s.sigs) {
+        if (!load_roots(&rt, no_system, argc, argv)) {
+            roots_free(&rt);
+            return 2;
+        }
+        s.trust = rt.count != 0 && rt.subjects != NULL ? &rt.list.store : NULL;
+    }
     for (i = 1; i < argc; i++) {
         wgt_status st;
+        if (strcmp(argv[i], "-t") == 0) {
+            i++;
+            continue;
+        }
         if (argv[i][0] == '-' && argv[i][1] != '\0')
             continue;
         npaths++;
@@ -467,6 +530,7 @@ static int run(int argc, char **argv)
     }
     if (npaths == 0) {
         usage();
+        roots_free(&rt);
         return 2;
     }
     fflush(stdout);
@@ -493,7 +557,11 @@ static int run(int argc, char **argv)
                 (unsigned long long)s.expired);
         fprintf(stderr, "wgtscan: nested signatures: %llu checked, %llu verified\n",
                 (unsigned long long)s.nested_checked, (unsigned long long)s.nested_ok);
+        if (s.trust != NULL)
+            fprintf(stderr, "wgtscan: trust: %llu signers chain to a trusted root, %llu do not\n",
+                    (unsigned long long)s.trusted, (unsigned long long)s.untrusted);
     }
+    roots_free(&rt);
     return s.errors ? 1 : 0;
 }
 

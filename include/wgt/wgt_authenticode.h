@@ -13,9 +13,10 @@
  * way; and checks that each certificate was within its validity period
  * when the signature was made.
  *
- * It does NOT decide trust: whether a chain's root is one the caller
- * trusts and revocation are left to the caller (root_name says where each
- * chain ends).
+ * Trust is the caller's: with a wgt_trust_store, each chain is also
+ * checked for ending at a certificate the caller trusts (an anchor is
+ * looked for before the certificates carried, so a trusted root wins over
+ * a cross-certificate for it). Revocation is not checked.
  */
 #ifndef WGT_AUTHENTICODE_H
 #define WGT_AUTHENTICODE_H
@@ -26,6 +27,7 @@
 #include "wgt/wgt_pubkey.h"
 #include "wgt/wgt_reader.h"
 #include "wgt/wgt_status.h"
+#include "wgt/wgt_trust.h"
 
 WGT_BEGIN_DECLS
 
@@ -61,6 +63,10 @@ WGT_BEGIN_DECLS
                                         digest without a DigestInfo. Accepted only for
                                         PKCS#9 countersignatures, as old VeriSign and
                                         Symantec authorities made them */
+#define WGT_AC_S_TRUSTED       0x40u /* the chain ends at a trust anchor: one that
+                                        verifies a certificate in the chain (it is
+                                        then counted in chain_len), or a self-issued
+                                        certificate in the chain that is an anchor */
 
 /* wgt_ac_timestamp.kind */
 #define WGT_AC_TS_NONE    0u
@@ -72,7 +78,8 @@ WGT_BEGIN_DECLS
 #define WGT_AC_TS_CONTENT_OK 0x02u /* RFC 3161: the authority's messageDigest matches the
                                       TSTInfo; PKCS#9: the same as IMPRINT_OK */
 #define WGT_AC_TS_VERIFIED   0x04u /* IMPRINT_OK, CONTENT_OK, and the authority's
-                                      SIG_OK, CHAIN_OK, and VALID at the time given */
+                                      SIG_OK, CHAIN_OK, and VALID at the time given,
+                                      and TRUSTED when a trust store is given */
 
 /* One signer: of a signature, or the authority of its timestamp. */
 typedef struct wgt_ac_signer {
@@ -88,6 +95,8 @@ typedef struct wgt_ac_signer {
     wgt_status status;       /* WGT_AC_S_SIG_OK */
     wgt_status chain_status; /* WGT_AC_S_CHAIN_OK */
     wgt_status time_status;  /* WGT_AC_S_VALID */
+    wgt_status trust_status; /* WGT_AC_S_TRUSTED; WGT_E_NOT_FOUND when no anchor is
+                                reached, WGT_E_UNSUPPORTED without a trust store */
     wgt_key_type key;        /* the certificate's key type */
     uint32_t key_bits;       /* its RSA modulus or EC field size */
     uint32_t chain_len;      /* certificates from this one up, each verified by the next */
@@ -95,8 +104,10 @@ typedef struct wgt_ac_signer {
     size_t root_name_len;
     size_t expired_name_len;
     char name[WGT_AC_NAME_MAX];      /* certificate's display name, UTF-8, unterminated */
-    char root_name[WGT_AC_NAME_MAX]; /* where the chain ends: the last certificate's
-                                        subject when it is self-issued, else its issuer */
+    char root_name[WGT_AC_NAME_MAX]; /* where the chain ends: the trust anchor's
+                                        subject when TRUSTED, else the last
+                                        certificate's subject when it is self-issued,
+                                        else its issuer */
     char expired_name[WGT_AC_NAME_MAX]; /* when time_status is WGT_E_EXPIRED, the subject
                                            of the lowest certificate in the chain that was
                                            outside its validity period */
@@ -148,6 +159,9 @@ typedef struct wgt_ac_params {
                                           timestamp times */
     int64_t now; /* current time, seconds since 1970 UTC, for signatures without a
                     verified timestamp */
+    const wgt_trust_store *trust; /* NULL: trust is not checked. Otherwise a
+                                     timestamp counts as VERIFIED only when its
+                                     authority is TRUSTED too */
 } wgt_ac_params;
 
 /*

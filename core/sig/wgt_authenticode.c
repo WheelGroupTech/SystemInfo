@@ -19,6 +19,7 @@
 /* Bounds on chain building, so crafted signatures cannot make it expensive. */
 #define MAX_CHAIN  16u /* certificates from the signer up */
 #define MAX_CHECKS 128u /* certificate signature verifications per file */
+#define MAX_ANCHORS 16u /* trust anchors tried per name */
 
 #define WIN_CERT_REVISION_1_0          0x0100u
 #define WIN_CERT_REVISION_2_0          0x0200u
@@ -491,7 +492,7 @@ static bool check_signer(sig_work *w, const wgt_alloc *a, const wgt_ac_params *p
     while (!found && next_cert(&certs, &w->cur))
         found = sid_matches(s->sid, &w->cur);
     if (!found) {
-        r->status = r->chain_status = r->time_status = WGT_E_NOT_FOUND;
+        r->status = r->chain_status = r->time_status = r->trust_status = WGT_E_NOT_FOUND;
         return false;
     }
     set_name(r->name, &r->name_len, w->cur.subject);
@@ -547,47 +548,159 @@ static wgt_status find_issuer(sig_work *w, const wgt_alloc *a, const wgt_ac_para
 }
 
 /*
+ * Looks in p->trust for an anchor that issued w->cur, leaving it in
+ * w->cand. *same is set when the anchor is w->cur itself (a self-issued
+ * certificate that is trusted as it is). Like find_issuer, an anchor valid
+ * at t is preferred; with valid_only, it is required.
+ */
+static bool find_anchor(sig_work *w, const wgt_alloc *a, const wgt_ac_params *p, bool have_t,
+                        int64_t t, bool valid_only, bool *same)
+{
+    wgt_span c, fallback = wgt_span_make(NULL, 0);
+    size_t i;
+
+    for (i = 0; i < MAX_ANCHORS; i++) {
+        if (p->trust->find_fn(p->trust->ctx, w->cur.issuer, i, &c) != WGT_OK)
+            break; /* no more, or the store failed */
+        if (WGT_FAILED(wgt_x509_parse(&c, &w->cand)) || !span_eq(w->cand.subject, w->cur.issuer))
+            continue; /* not what was asked for */
+        if (span_eq(w->cand.whole, w->cur.whole)) {
+            *same = true;
+            return true;
+        }
+        if (w->cur.aki.len != 0 && w->cand.ski.len != 0 && !span_eq(w->cur.aki, w->cand.ski))
+            continue;
+        if (++w->checks > MAX_CHECKS)
+            break;
+        if (wgt_x509_check_issued(&w->cur, &w->cand, p->hash, p->pubkey, a) != WGT_OK)
+            continue;
+        if (!have_t || wgt_x509_valid_at(&w->cand, t) == WGT_OK) {
+            *same = false;
+            return true;
+        }
+        if (valid_only)
+            continue;
+        if (fallback.len == 0)
+            fallback = w->cand.whole;
+    }
+    *same = false;
+    return fallback.len != 0 && WGT_SUCCEEDED(wgt_x509_parse(&fallback, &w->cand));
+}
+
+/* The outcome of one walk up a chain. */
+typedef struct chain_walk {
+    wgt_status st;    /* the chain */
+    wgt_status vt;    /* validity at t */
+    uint32_t len;
+    uint32_t flags;   /* WGT_AC_S_ROOT_INCLUDED, WGT_AC_S_TRUSTED */
+    wgt_span root;    /* name where the chain ends */
+    wgt_span expired; /* subject of the lowest certificate not valid at t */
+} chain_walk;
+
+static void walk_valid(const wgt_x509 *x, bool have_t, int64_t t, chain_walk *c)
+{
+    if (c->vt != WGT_OK)
+        return;
+    c->vt = have_t ? wgt_x509_valid_at(x, t) : WGT_E_UNSUPPORTED;
+    if (c->vt == WGT_E_EXPIRED)
+        c->expired = x->subject;
+}
+
+/* Ends the walk at the anchor find_anchor left in w->cand. */
+static void walk_anchor(sig_work *w, bool same, bool have_t, int64_t t, chain_walk *c)
+{
+    if (same) {
+        c->flags |= WGT_AC_S_ROOT_INCLUDED;
+    } else {
+        c->len++;
+        walk_valid(&w->cand, have_t, t, c);
+    }
+    c->flags |= WGT_AC_S_TRUSTED;
+    c->root = w->cand.subject;
+    c->st = WGT_OK;
+}
+
+/*
  * Follows the chain up from w->cur, and checks each certificate in it
- * against t when have_t.
+ * against t when have_t. At each step a trust anchor that issued the
+ * certificate is preferred to the certificates carried, except that with
+ * expired_last an anchor not valid at t is used only where the carried
+ * certificates lead nowhere.
+ */
+static void walk_chain(sig_work *w, const wgt_alloc *a, const wgt_ac_params *p,
+                       wgt_span certs, bool have_t, int64_t t, bool expired_last, chain_walk *c)
+{
+    bool same;
+
+    c->st = WGT_OK;
+    c->vt = WGT_OK;
+    c->len = 1;
+    c->flags = 0;
+    c->root = c->expired = wgt_span_make(NULL, 0);
+    for (;;) {
+        walk_valid(&w->cur, have_t, t, c);
+        if (p->trust != NULL && find_anchor(w, a, p, have_t, t, expired_last, &same)) {
+            walk_anchor(w, same, have_t, t, c);
+            return;
+        }
+        if (w->cur.flags & WGT_X509_F_SELF_ISSUED) {
+            c->flags |= WGT_AC_S_ROOT_INCLUDED;
+            c->root = w->cur.subject;
+            return;
+        }
+        if (c->len == MAX_CHAIN) {
+            c->st = WGT_E_MALFORMED; /* a cycle, or absurdly long */
+            break;
+        }
+        c->st = find_issuer(w, a, p, certs, have_t, t);
+        if (WGT_FAILED(c->st) && expired_last && find_anchor(w, a, p, have_t, t, false, &same)) {
+            walk_anchor(w, same, have_t, t, c);
+            return;
+        }
+        if (c->st == WGT_E_NOT_FOUND) {
+            c->st = WGT_OK; /* the issuer is not carried; usually the root */
+            break;
+        }
+        if (WGT_FAILED(c->st))
+            break;
+        c->len++;
+    }
+    c->root = w->cur.issuer;
+}
+
+/*
+ * Checks the chain up from w->cur. When it ends at a trusted anchor that
+ * was not valid at t, the carried certificates may still lead to one that
+ * was (a cross-certificate to a newer root, say), so that path is tried as
+ * well, and used if it is trusted and valid throughout.
  */
 static void check_chain(sig_work *w, const wgt_alloc *a, const wgt_ac_params *p,
                         wgt_span certs, bool have_t, int64_t t, wgt_ac_signer *r)
 {
-    wgt_status st, vt = have_t ? WGT_OK : WGT_E_UNSUPPORTED;
+    chain_walk c, alt;
+    wgt_span start = w->cur.whole;
 
-    r->chain_len = 1;
-    for (;;) {
-        if (vt == WGT_OK && have_t) {
-            vt = wgt_x509_valid_at(&w->cur, t);
-            if (vt == WGT_E_EXPIRED)
-                set_name(r->expired_name, &r->expired_name_len, w->cur.subject);
-        }
-        if (w->cur.flags & WGT_X509_F_SELF_ISSUED) {
-            r->flags |= WGT_AC_S_ROOT_INCLUDED;
-            st = WGT_OK;
-            break;
-        }
-        if (r->chain_len == MAX_CHAIN) {
-            st = WGT_E_MALFORMED; /* a cycle, or absurdly long */
-            break;
-        }
-        st = find_issuer(w, a, p, certs, have_t, t);
-        if (st == WGT_E_NOT_FOUND) {
-            st = WGT_OK; /* the issuer is not carried; usually the root */
-            break;
-        }
-        if (WGT_FAILED(st))
-            break;
-        r->chain_len++;
+    walk_chain(w, a, p, certs, have_t, t, false, &c);
+    if ((c.flags & WGT_AC_S_TRUSTED) && c.vt == WGT_E_EXPIRED &&
+        WGT_SUCCEEDED(wgt_x509_parse(&start, &w->cur))) {
+        walk_chain(w, a, p, certs, have_t, t, true, &alt);
+        if (alt.st == WGT_OK && alt.vt == WGT_OK && (alt.flags & WGT_AC_S_TRUSTED))
+            c = alt;
     }
-    r->chain_status = st;
-    if (st == WGT_OK)
+    r->chain_len = c.len;
+    r->flags |= c.flags;
+    r->chain_status = c.st;
+    if (c.st == WGT_OK)
         r->flags |= WGT_AC_S_CHAIN_OK;
-    r->time_status = vt;
-    if (vt == WGT_OK)
+    r->time_status = have_t ? c.vt : WGT_E_UNSUPPORTED;
+    if (r->time_status == WGT_OK)
         r->flags |= WGT_AC_S_VALID;
-    set_name(r->root_name, &r->root_name_len,
-             (w->cur.flags & WGT_X509_F_SELF_ISSUED) ? w->cur.subject : w->cur.issuer);
+    r->trust_status = p->trust == NULL               ? WGT_E_UNSUPPORTED
+                      : (c.flags & WGT_AC_S_TRUSTED) ? WGT_OK
+                                                     : WGT_E_NOT_FOUND;
+    if (c.expired.len != 0)
+        set_name(r->expired_name, &r->expired_name_len, c.expired);
+    set_name(r->root_name, &r->root_name_len, c.root);
 }
 
 /* ---- Timestamps -------------------------------------------------------- */
@@ -658,7 +771,8 @@ static void check_timestamp(sig_work *w, const wgt_alloc *a, const wgt_ac_params
                             wgt_ac_timestamp *ts)
 {
     const uint32_t verified = WGT_AC_TS_IMPRINT_OK | WGT_AC_TS_CONTENT_OK;
-    const uint32_t tsa_ok = WGT_AC_S_SIG_OK | WGT_AC_S_CHAIN_OK | WGT_AC_S_VALID;
+    const uint32_t tsa_ok = WGT_AC_S_SIG_OK | WGT_AC_S_CHAIN_OK | WGT_AC_S_VALID |
+                            (p->trust != NULL ? WGT_AC_S_TRUSTED : 0u);
     wgt_span attrs = w->sd.signer.unsigned_attrs, sig_value = w->sd.signer.signature;
     wgt_span certs = w->sd.certs;
     wgt_der_elem v;
@@ -677,7 +791,8 @@ static void check_timestamp(sig_work *w, const wgt_alloc *a, const wgt_ac_params
 
 static void init_signer(wgt_ac_signer *r)
 {
-    r->status = r->chain_status = r->time_status = WGT_E_UNSUPPORTED; /* not checked */
+    r->status = r->chain_status = r->time_status = r->trust_status =
+        WGT_E_UNSUPPORTED; /* not checked */
 }
 
 /*
@@ -944,7 +1059,8 @@ wgt_status wgt_authenticode_check(const wgt_reader *r, const wgt_alloc *a,
     if (out == NULL)
         return WGT_E_INVALID_ARG;
     wgt_memset(out, 0, sizeof *out);
-    if (r == NULL || a == NULL || p == NULL || p->hash == NULL)
+    if (r == NULL || a == NULL || p == NULL || p->hash == NULL ||
+        (p->trust != NULL && p->trust->find_fn == NULL))
         return WGT_E_INVALID_ARG;
 
     CHECK(wgt_pe_parse(r, &pe));

@@ -241,9 +241,9 @@ static size_t build_image(uint8_t *img, bool signed_image, uint16_t cert_type)
 
 #define T_2100 4102444800LL /* 2100-01-01, after every test certificate expires */
 
-/* Checks img with both providers; validity at now when have_now. */
-static wgt_status check_at(const uint8_t *img, size_t n, wgt_authenticode *ac, bool have_now,
-                           int64_t now)
+/* Checks img with both providers and trust (may be NULL); validity at now when have_now. */
+static wgt_status check_trust(const uint8_t *img, size_t n, wgt_authenticode *ac, bool have_now,
+                              int64_t now, const wgt_trust_store *trust)
 {
     wgt_mem_reader m;
     wgt_ac_params p;
@@ -253,8 +253,15 @@ static wgt_status check_at(const uint8_t *img, size_t n, wgt_authenticode *ac, b
     p.pubkey = wgt_soft_pubkey_provider();
     p.have_now = have_now;
     p.now = now;
+    p.trust = trust;
     wgt_mem_reader_init(&m, wgt_span_make(img, n));
     return wgt_authenticode_check(&m.reader, &wgt_test_heap, &p, ac);
+}
+
+static wgt_status check_at(const uint8_t *img, size_t n, wgt_authenticode *ac, bool have_now,
+                           int64_t now)
+{
+    return check_trust(img, n, ac, have_now, now, NULL);
 }
 
 static wgt_status check(const uint8_t *img, size_t n, wgt_authenticode *ac)
@@ -701,6 +708,197 @@ static void test_ts_nested(void)
     WGT_CHECK_EQ(wgt_test_live_allocs(), 0);
 }
 
+/* A trust list over up to two certificates; NULL ones are left out. */
+typedef struct anchors {
+    wgt_span certs[2];
+    wgt_span subjects[2];
+    wgt_trust_list list;
+    size_t bad;
+} anchors;
+
+static const wgt_trust_store *trust_of(anchors *t, const uint8_t *c0, size_t n0,
+                                       const uint8_t *c1, size_t n1)
+{
+    size_t k = 0;
+
+    if (c0 != NULL)
+        t->certs[k++] = wgt_span_make(c0, n0);
+    if (c1 != NULL)
+        t->certs[k++] = wgt_span_make(c1, n1);
+    wgt_trust_list_init(&t->list, t->certs, t->subjects, k, &t->bad);
+    return &t->list.store;
+}
+
+/* A store that answers every name with the same certificate. */
+static wgt_status any_find(void *ctx, wgt_span subject, size_t index, wgt_span *cert)
+{
+    WGT_UNUSED(subject);
+    if (index != 0)
+        return WGT_E_NOT_FOUND;
+    *cert = *(const wgt_span *)ctx;
+    return WGT_OK;
+}
+
+static void test_trust(void)
+{
+    static const uint8_t junk[] = { 0x30, 0x03, 0x02, 0x01, 0x00 };
+    static uint8_t longer[sizeof k_cert_root + 1];
+    static wgt_authenticode ac;
+    const wgt_ac_sig *g = &ac.sig[0], *nst = &ac.sig[1];
+    const wgt_ac_signer *r = &g->signer;
+    const uint32_t s_all = WGT_AC_S_SIG_OK | WGT_AC_S_CHAIN_OK | WGT_AC_S_EKU | WGT_AC_S_VALID;
+    const uint32_t trusted = s_all | WGT_AC_S_TRUSTED;
+    const wgt_trust_store *ts;
+    wgt_trust_store bad_store, any;
+    wgt_span ec = wgt_span_make(k_cert_ec, sizeof k_cert_ec);
+    anchors t;
+
+    /* Without a store, trust is not checked. */
+    WGT_CHECK(check_at(k_pe_rsa_chain, sizeof k_pe_rsa_chain, &ac, true, FX_TS_TIME) == WGT_OK);
+    WGT_CHECK_EQ(r->trust_status, WGT_E_UNSUPPORTED);
+    WGT_CHECK_EQ(r->flags, s_all);
+
+    /* The root is not carried; an anchor for it ends the chain. */
+    ts = trust_of(&t, k_cert_root, sizeof k_cert_root, NULL, 0);
+    WGT_CHECK_EQ(t.bad, 0);
+    WGT_CHECK(check_trust(k_pe_rsa_chain, sizeof k_pe_rsa_chain, &ac, true, FX_TS_TIME, ts) ==
+              WGT_OK);
+    WGT_CHECK_EQ(r->flags, trusted);
+    WGT_CHECK_EQ(r->trust_status, WGT_OK);
+    WGT_CHECK_EQ(r->chain_len, 3);
+    WGT_CHECK(name_is(r->root_name, r->root_name_len, "SystemInfo Test Root"));
+
+    /* An intermediate may be an anchor. */
+    ts = trust_of(&t, k_cert_inter, sizeof k_cert_inter, NULL, 0);
+    WGT_CHECK(check_trust(k_pe_rsa_chain, sizeof k_pe_rsa_chain, &ac, true, FX_TS_TIME, ts) ==
+              WGT_OK);
+    WGT_CHECK_EQ(r->flags, trusted);
+    WGT_CHECK_EQ(r->chain_len, 2);
+    WGT_CHECK(name_is(r->root_name, r->root_name_len, "SystemInfo Test Intermediate"));
+
+    /* Unrelated anchors, and ones that do not parse, are never reached. */
+    ts = trust_of(&t, k_cert_old_root, sizeof k_cert_old_root, junk, sizeof junk);
+    WGT_CHECK_EQ(t.bad, 1);
+    WGT_CHECK(check_trust(k_pe_rsa_chain, sizeof k_pe_rsa_chain, &ac, true, FX_TS_TIME, ts) ==
+              WGT_OK);
+    WGT_CHECK_EQ(r->flags, s_all);
+    WGT_CHECK_EQ(r->trust_status, WGT_E_NOT_FOUND);
+    WGT_CHECK_EQ(r->chain_len, 2);
+    memcpy(longer, k_cert_root, sizeof k_cert_root);
+    ts = trust_of(&t, longer, sizeof longer, NULL, 0); /* a certificate and a stray byte */
+    WGT_CHECK_EQ(t.bad, 1);
+    WGT_CHECK(check_trust(k_pe_rsa_chain, sizeof k_pe_rsa_chain, &ac, true, FX_TS_TIME, ts) ==
+              WGT_OK);
+    WGT_CHECK_EQ(r->trust_status, WGT_E_NOT_FOUND);
+
+    /* A store that returns a certificate with another name is ignored. */
+    any.ctx = &ec;
+    any.find_fn = any_find;
+    WGT_CHECK(check_trust(k_pe_rsa_chain, sizeof k_pe_rsa_chain, &ac, true, FX_TS_TIME, &any) ==
+              WGT_OK);
+    WGT_CHECK_EQ(r->trust_status, WGT_E_NOT_FOUND);
+    bad_store.ctx = NULL;
+    bad_store.find_fn = NULL;
+    WGT_CHECK(check_trust(k_pe_rsa_chain, sizeof k_pe_rsa_chain, &ac, true, FX_TS_TIME,
+                          &bad_store) == WGT_E_INVALID_ARG);
+
+    /*
+     * The expired cross-certificate: without trust the chain runs through
+     * it to the old root and is not valid. A trusted root for the same key
+     * is preferred to it, as Windows does with its own roots.
+     */
+    WGT_CHECK(check_at(k_pe_cross, sizeof k_pe_cross, &ac, true, FX_TS_TIME) == WGT_OK);
+    WGT_CHECK_EQ(g->certs, 3);
+    WGT_CHECK_EQ(r->chain_len, 3);
+    WGT_CHECK_EQ(r->time_status, WGT_E_EXPIRED);
+    WGT_CHECK(name_is(r->expired_name, r->expired_name_len, "SystemInfo Test Root"));
+    WGT_CHECK(name_is(r->root_name, r->root_name_len, "SystemInfo Old Root"));
+    ts = trust_of(&t, k_cert_root, sizeof k_cert_root, NULL, 0);
+    WGT_CHECK(check_trust(k_pe_cross, sizeof k_pe_cross, &ac, true, FX_TS_TIME, ts) == WGT_OK);
+    WGT_CHECK_EQ(r->flags, trusted);
+    WGT_CHECK_EQ(r->chain_len, 3);
+    WGT_CHECK_EQ(r->expired_name_len, 0);
+    WGT_CHECK(name_is(r->root_name, r->root_name_len, "SystemInfo Test Root"));
+
+    /* Trusting only the old root keeps the cross-certificate, expired. */
+    ts = trust_of(&t, k_cert_old_root, sizeof k_cert_old_root, NULL, 0);
+    WGT_CHECK(check_trust(k_pe_cross, sizeof k_pe_cross, &ac, true, FX_TS_TIME, ts) == WGT_OK);
+    WGT_CHECK_EQ(r->flags, trusted & ~WGT_AC_S_VALID);
+    WGT_CHECK_EQ(r->chain_len, 4);
+    WGT_CHECK(name_is(r->expired_name, r->expired_name_len, "SystemInfo Test Root"));
+    WGT_CHECK(name_is(r->root_name, r->root_name_len, "SystemInfo Old Root"));
+
+    /* Of two anchors with the root's name and key, the valid one is used. */
+    ts = trust_of(&t, k_cert_cross, sizeof k_cert_cross, k_cert_root, sizeof k_cert_root);
+    WGT_CHECK(check_trust(k_pe_rsa_chain, sizeof k_pe_rsa_chain, &ac, true, FX_TS_TIME, ts) ==
+              WGT_OK);
+    WGT_CHECK_EQ(r->flags, trusted);
+    ts = trust_of(&t, k_cert_cross, sizeof k_cert_cross, NULL, 0);
+    WGT_CHECK(check_trust(k_pe_rsa_chain, sizeof k_pe_rsa_chain, &ac, true, FX_TS_TIME, ts) ==
+              WGT_OK);
+    WGT_CHECK_EQ(r->flags, trusted & ~WGT_AC_S_VALID); /* the only one, so used */
+    WGT_CHECK_EQ(r->time_status, WGT_E_EXPIRED);
+
+    /*
+     * An expired anchor for the root's key, and a valid cross-certificate
+     * carried up to a trusted old root: the path that is valid throughout
+     * wins, as in Windows. Without the old root the expired anchor is the
+     * only trusted end, so it is kept.
+     */
+    ts = trust_of(&t, k_cert_cross, sizeof k_cert_cross, k_cert_old_root, sizeof k_cert_old_root);
+    WGT_CHECK(check_trust(k_pe_cross_valid, sizeof k_pe_cross_valid, &ac, true, FX_TS_TIME, ts) ==
+              WGT_OK);
+    WGT_CHECK_EQ(r->flags, trusted);
+    WGT_CHECK_EQ(r->chain_len, 4);
+    WGT_CHECK_EQ(r->expired_name_len, 0);
+    WGT_CHECK(name_is(r->root_name, r->root_name_len, "SystemInfo Old Root"));
+    ts = trust_of(&t, k_cert_cross, sizeof k_cert_cross, NULL, 0);
+    WGT_CHECK(check_trust(k_pe_cross_valid, sizeof k_pe_cross_valid, &ac, true, FX_TS_TIME, ts) ==
+              WGT_OK);
+    WGT_CHECK_EQ(r->flags, trusted & ~WGT_AC_S_VALID);
+    WGT_CHECK_EQ(r->chain_len, 3);
+    WGT_CHECK(name_is(r->expired_name, r->expired_name_len, "SystemInfo Test Root"));
+    WGT_CHECK(name_is(r->root_name, r->root_name_len, "SystemInfo Test Root"));
+    /* Not judged at a time, the anchor is taken first, as before. */
+    ts = trust_of(&t, k_cert_cross, sizeof k_cert_cross, k_cert_old_root, sizeof k_cert_old_root);
+    WGT_CHECK(check_trust(k_pe_cross_valid, sizeof k_pe_cross_valid, &ac, false, 0, ts) ==
+              WGT_OK);
+    WGT_CHECK_EQ(r->chain_len, 3);
+    WGT_CHECK_EQ(r->trust_status, WGT_OK);
+
+    /* A self-signed signer that is itself an anchor. */
+    ts = trust_of(&t, k_cert_ec, sizeof k_cert_ec, NULL, 0);
+    WGT_CHECK(check_trust(k_pe_ec_leaf, sizeof k_pe_ec_leaf, &ac, true, FX_TS_TIME, ts) ==
+              WGT_OK);
+    WGT_CHECK_EQ(r->trust_status, WGT_OK);
+    WGT_CHECK(r->flags & WGT_AC_S_TRUSTED);
+    WGT_CHECK(r->flags & WGT_AC_S_ROOT_INCLUDED);
+    WGT_CHECK_EQ(r->chain_len, 1);
+
+    /*
+     * With a store, a timestamp counts only when its authority is trusted
+     * too. Trusting the intermediate covers the signers but not the
+     * authority, which the root issued.
+     */
+    ts = trust_of(&t, k_cert_root, sizeof k_cert_root, NULL, 0);
+    WGT_CHECK(check_trust(k_pe_ts_nested, sizeof k_pe_ts_nested, &ac, true, T_2100, ts) ==
+              WGT_OK);
+    WGT_CHECK(g->ts.flags & WGT_AC_TS_VERIFIED);
+    WGT_CHECK(g->ts.tsa.flags & WGT_AC_S_TRUSTED);
+    WGT_CHECK(g->flags & WGT_AC_TIME_FROM_TS);
+    WGT_CHECK_EQ(r->flags, trusted);
+    WGT_CHECK(nst->ts.flags & WGT_AC_TS_VERIFIED);
+    ts = trust_of(&t, k_cert_inter, sizeof k_cert_inter, NULL, 0);
+    WGT_CHECK(check_trust(k_pe_ts_nested, sizeof k_pe_ts_nested, &ac, true, T_2100, ts) ==
+              WGT_OK);
+    WGT_CHECK_EQ(g->ts.tsa.trust_status, WGT_E_NOT_FOUND);
+    WGT_CHECK_EQ(g->ts.flags & WGT_AC_TS_VERIFIED, 0);
+    WGT_CHECK_EQ(g->flags & WGT_AC_TIME_FROM_TS, 0);
+    WGT_CHECK_EQ(r->flags, trusted & ~WGT_AC_S_VALID); /* judged in 2100 instead */
+    WGT_CHECK_EQ(r->time_status, WGT_E_EXPIRED);
+    WGT_CHECK_EQ(wgt_test_live_allocs(), 0);
+}
+
 void test_authenticode(void)
 {
     static uint8_t img[IMG_CAP];
@@ -714,6 +912,7 @@ void test_authenticode(void)
     test_rsa_chain();
     test_ec_leaf();
     test_ts_nested();
+    test_trust();
 
     /* Unsigned image: no error, no flags. */
     n = build_image(img, false, 2);

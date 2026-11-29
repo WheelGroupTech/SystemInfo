@@ -12,5 +12,6 @@ set(WGT_CORE_SOURCES
     pe/wgt_pe.c
     pk/wgt_pubkey.c
     x509/wgt_x509.c
+    x509/wgt_trust.c
     sig/wgt_authenticode.c
 )
