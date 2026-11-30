@@ -541,16 +541,31 @@ static void test_rsa_chain(void)
     WGT_CHECK_EQ(wgt_test_live_allocs(), 0);
 }
 
-/* signtool with a self-signed ECDSA P-256 leaf: the signer is not checked yet. */
+/* signtool with a self-signed ECDSA P-256 leaf. */
 static void test_ec_leaf(void)
 {
+    static uint8_t img[sizeof k_pe_ec_leaf];
     static wgt_authenticode ac;
     const wgt_ac_signer *r = &ac.sig[0].signer;
+    const uint32_t ok = WGT_AC_S_SIG_OK | WGT_AC_S_CHAIN_OK | WGT_AC_S_ROOT_INCLUDED | WGT_AC_S_EKU;
+    size_t i;
 
     WGT_CHECK(check(k_pe_ec_leaf, sizeof k_pe_ec_leaf, &ac) == WGT_OK);
     WGT_CHECK_EQ(ac.sig[0].flags, WGT_AC_DIGEST_OK | WGT_AC_CONTENT_OK);
-    WGT_CHECK_EQ(r->flags, WGT_AC_S_CHAIN_OK | WGT_AC_S_ROOT_INCLUDED | WGT_AC_S_EKU);
-    WGT_CHECK_EQ(r->status, WGT_E_UNSUPPORTED);
+    WGT_CHECK_EQ(r->flags, ok);
+    WGT_CHECK_EQ(r->status, WGT_OK);
+
+    /* The signer's signature is the last thing in the certificate table. */
+    memcpy(img, k_pe_ec_leaf, sizeof img);
+    i = sizeof img;
+    while (i != 0 && img[i - 1] == 0)
+        i--; /* the table is padded to 8 bytes */
+    WGT_CHECK(i > 10);
+    img[i - 2] ^= 1;
+    WGT_CHECK(check(img, sizeof img, &ac) == WGT_OK);
+    WGT_CHECK_EQ(r->status, WGT_E_BAD_SIGNATURE);
+    WGT_CHECK_EQ(r->flags, ok & ~WGT_AC_S_SIG_OK);
+    WGT_CHECK(check(k_pe_ec_leaf, sizeof k_pe_ec_leaf, &ac) == WGT_OK);
     WGT_CHECK_EQ(r->key, WGT_KEY_EC);
     WGT_CHECK_EQ(r->key_bits, 256);
     WGT_CHECK_EQ(ac.sig[0].certs, 1);

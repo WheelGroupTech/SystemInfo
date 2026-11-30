@@ -1,7 +1,8 @@
 /* SPDX-License-Identifier: MIT OR GPL-2.0-only */
 /*
- * Tests for SubjectPublicKeyInfo parsing and the portable RSA verifier,
- * against signatures made by .NET (CNG) in tests/data/make-fixtures.ps1.
+ * Tests for SubjectPublicKeyInfo parsing and the portable RSA and ECDSA
+ * verifiers, against signatures made by .NET (CNG) in
+ * tests/data/make-fixtures.ps1.
  */
 #include <stdio.h>
 #include <string.h>
@@ -9,6 +10,7 @@
 #include "wgt_test.h"
 
 #include "data/fixtures.h"
+#include "wgt/wgt_der.h"
 #include "wgt/wgt_pubkey.h"
 #include "wgt/wgt_soft_hash.h"
 #include "wgt/wgt_soft_pubkey.h"
@@ -266,6 +268,123 @@ static void test_rsa_limits(void)
                                 wgt_hash_size(v->hash), s) == WGT_E_INVALID_ARG);
 }
 
+/* Builds SEQUENCE { INTEGER r, INTEGER s } from raw big-endian values. */
+static void ecdsa_sig(dbuf *o, const uint8_t *r, size_t rn, const uint8_t *s, size_t sn)
+{
+    static dbuf body;
+
+    body.n = 0;
+    tlv_raw(&body, 0x02, r, rn);
+    tlv_raw(&body, 0x02, s, sn);
+    o->n = 0;
+    tlv(o, 0x30, &body);
+}
+
+static void test_ec_vectors(void)
+{
+    static dbuf o;
+    static uint8_t pt[200];
+    uint8_t d[WGT_HASH_MAX_SIZE];
+    const uint8_t one = 1, zero = 0;
+    wgt_pubkey key;
+    wgt_der_elem seq, r, s;
+    wgt_span body;
+    size_t i;
+
+    for (i = 0; i < WGT_ARRAY_COUNT(k_ec_vectors); i++) {
+        const fx_ec *v = &k_ec_vectors[i];
+        wgt_span sig = wgt_span_make(v->sig, v->sig_len);
+
+        WGT_CHECK(wgt_pubkey_parse(wgt_span_make(v->spki, v->spki_len), &key) == WGT_OK);
+        WGT_CHECK_EQ(key.type, WGT_KEY_EC);
+        digest_abc(v->hash, d);
+        WGT_CHECK(verify(&key, WGT_SIG_ECDSA, v->hash, d, sig) == WGT_OK);
+
+        /* Another digest, or another hash of the same length, fails. */
+        d[0] ^= 1;
+        WGT_CHECK(verify(&key, WGT_SIG_ECDSA, v->hash, d, sig) == WGT_E_BAD_SIGNATURE);
+        d[0] ^= 1;
+        d[wgt_hash_size(v->hash) - 1] ^= 0x80;
+        WGT_CHECK(verify(&key, WGT_SIG_ECDSA, v->hash, d, sig) ==
+                  (key.curve == WGT_CURVE_P256 && v->hash == WGT_HASH_SHA512
+                       ? WGT_OK /* past the 256 bits that are used */
+                       : WGT_E_BAD_SIGNATURE));
+        d[wgt_hash_size(v->hash) - 1] ^= 0x80;
+
+        /* r and s swapped, or s replaced by 1; r or s zero, or as large as n. */
+        body = sig;
+        WGT_CHECK(wgt_der_expect(&body, 0x30, &seq) == WGT_OK);
+        body = seq.value;
+        WGT_CHECK(wgt_der_expect(&body, 0x02, &r) == WGT_OK);
+        WGT_CHECK(wgt_der_expect(&body, 0x02, &s) == WGT_OK);
+        ecdsa_sig(&o, s.value.p, s.value.len, r.value.p, r.value.len);
+        WGT_CHECK(verify(&key, WGT_SIG_ECDSA, v->hash, d, wgt_span_make(o.b, o.n)) ==
+                  WGT_E_BAD_SIGNATURE);
+        ecdsa_sig(&o, r.value.p, r.value.len, &one, 1);
+        WGT_CHECK(verify(&key, WGT_SIG_ECDSA, v->hash, d, wgt_span_make(o.b, o.n)) ==
+                  WGT_E_BAD_SIGNATURE);
+        ecdsa_sig(&o, &zero, 1, s.value.p, s.value.len);
+        WGT_CHECK(verify(&key, WGT_SIG_ECDSA, v->hash, d, wgt_span_make(o.b, o.n)) ==
+                  WGT_E_BAD_SIGNATURE);
+        memset(pt, 0xFF, 67);
+        pt[0] = 0;
+        ecdsa_sig(&o, r.value.p, r.value.len, pt, 67); /* above n on every curve */
+        WGT_CHECK(verify(&key, WGT_SIG_ECDSA, v->hash, d, wgt_span_make(o.b, o.n)) ==
+                  WGT_E_BAD_SIGNATURE);
+        pt[0] = 0xFF;
+        ecdsa_sig(&o, r.value.p, r.value.len, pt, 1); /* negative */
+        WGT_CHECK(verify(&key, WGT_SIG_ECDSA, v->hash, d, wgt_span_make(o.b, o.n)) ==
+                  WGT_E_BAD_SIGNATURE);
+        /* Leading zero octets are tolerated. */
+        pt[0] = 0;
+        memcpy(pt + 1, s.value.p, s.value.len);
+        ecdsa_sig(&o, r.value.p, r.value.len, pt, s.value.len + 1);
+        WGT_CHECK(verify(&key, WGT_SIG_ECDSA, v->hash, d, wgt_span_make(o.b, o.n)) == WGT_OK);
+
+        /* Encodings that are not one Ecdsa-Sig-Value. */
+        WGT_CHECK(verify(&key, WGT_SIG_ECDSA, v->hash, d, wgt_span_make(v->sig, v->sig_len - 1)) ==
+                  WGT_E_BAD_SIGNATURE);
+        memcpy(o.b, v->sig, v->sig_len);
+        o.b[v->sig_len] = 0;
+        WGT_CHECK(verify(&key, WGT_SIG_ECDSA, v->hash, d, wgt_span_make(o.b, v->sig_len + 1)) ==
+                  WGT_E_BAD_SIGNATURE);
+        WGT_CHECK(verify(&key, WGT_SIG_ECDSA, v->hash, d, wgt_span_make(o.b, 0)) ==
+                  WGT_E_BAD_SIGNATURE);
+
+        /* Public points off the curve, compressed, or of the wrong size. */
+        WGT_CHECK(key.point.len <= sizeof pt);
+        memcpy(pt, key.point.p, key.point.len);
+        key.point = wgt_span_make(pt, key.point.len);
+        pt[key.point.len - 1] ^= 1;
+        WGT_CHECK(verify(&key, WGT_SIG_ECDSA, v->hash, d, sig) == WGT_E_MALFORMED);
+        pt[key.point.len - 1] ^= 1;
+        WGT_CHECK(verify(&key, WGT_SIG_ECDSA, v->hash, d, sig) == WGT_OK);
+        memset(pt + 1, 0xFF, (key.point.len - 1) / 2); /* x above p */
+        WGT_CHECK(verify(&key, WGT_SIG_ECDSA, v->hash, d, sig) == WGT_E_MALFORMED);
+        pt[0] = 0x02;
+        WGT_CHECK(verify(&key, WGT_SIG_ECDSA, v->hash, d, sig) == WGT_E_UNSUPPORTED);
+        pt[0] = 0x04;
+        key.point.len--;
+        WGT_CHECK(verify(&key, WGT_SIG_ECDSA, v->hash, d, sig) == WGT_E_MALFORMED);
+        key.point.len = 0;
+        WGT_CHECK(verify(&key, WGT_SIG_ECDSA, v->hash, d, sig) == WGT_E_MALFORMED);
+        WGT_CHECK(verify(&key, WGT_SIG_RSA_PKCS1, v->hash, d, sig) == WGT_E_INVALID_ARG);
+    }
+
+    /* The same key under another curve has the wrong point size. */
+    WGT_CHECK(wgt_pubkey_parse(wgt_span_make(k_ec_vectors[0].spki, k_ec_vectors[0].spki_len),
+                               &key) == WGT_OK);
+    digest_abc(k_ec_vectors[0].hash, d);
+    key.curve = WGT_CURVE_P384;
+    WGT_CHECK(verify(&key, WGT_SIG_ECDSA, k_ec_vectors[0].hash, d,
+                     wgt_span_make(k_ec_vectors[0].sig, k_ec_vectors[0].sig_len)) ==
+              WGT_E_MALFORMED);
+    key.curve = WGT_CURVE_NONE;
+    WGT_CHECK(verify(&key, WGT_SIG_ECDSA, k_ec_vectors[0].hash, d,
+                     wgt_span_make(k_ec_vectors[0].sig, k_ec_vectors[0].sig_len)) ==
+              WGT_E_UNSUPPORTED);
+}
+
 static void test_spki(void)
 {
     static dbuf o;
@@ -328,6 +447,7 @@ void test_pubkey(void)
     test_rsa_vectors();
     test_rsa_bare();
     test_rsa_limits();
+    test_ec_vectors();
     test_spki();
     WGT_CHECK_EQ(wgt_test_live_allocs(), 0);
 }

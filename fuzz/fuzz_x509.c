@@ -1,11 +1,12 @@
 /* SPDX-License-Identifier: MIT OR GPL-2.0-only */
 /*
  * fuzz_x509.c - libFuzzer target for X.509 certificates, SubjectPublicKeyInfo,
- * display names, and RSA verification of self-signatures.
+ * display names, and RSA and ECDSA verification of self-signatures.
  *
  * The input is a run of DER certificates; each one that parses is checked
  * against its own key, which drives the RSA code with arbitrary moduli,
- * exponents, and signatures.
+ * exponents, and signatures, and the ECDSA code with arbitrary points and
+ * signatures (the ec.der seed is a valid self-signed P-256 certificate).
  */
 #include <stdlib.h>
 #include <string.h>

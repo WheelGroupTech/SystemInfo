@@ -4,7 +4,7 @@ using namespace System.Security.Cryptography.X509Certificates
 using namespace System.Security.Cryptography.Pkcs
 <#
 .SYNOPSIS
-Regenerates tests/data/fixtures.h: RSA test vectors and Authenticode-signed
+Regenerates tests/data/fixtures.h: RSA and ECDSA test vectors and Authenticode-signed
 PE images made with Windows' own signtool.
 
 .DESCRIPTION
@@ -150,6 +150,44 @@ Emit '    size_t sig_len;'
 Emit '} fx_rsa;'
 Emit ''
 Emit 'static const fx_rsa k_rsa_vectors[] = {'
+$rows | ForEach-Object { Emit $_ }
+Emit '};'
+Emit ''
+
+# ---- ECDSA verification vectors -------------------------------------------
+
+# Digests longer than the curve (SHA-512 on P-256) are truncated, and
+# shorter ones (SHA-1 on P-521) are not padded.
+$ecVectors = @(
+    @('nistP256', 'SHA256'), @('nistP256', 'SHA512'), @('nistP384', 'SHA384'),
+    @('nistP384', 'SHA1'), @('nistP521', 'SHA512'), @('nistP521', 'SHA256')
+)
+$rows = @()
+$i = 0
+foreach ($v in $ecVectors) {
+    $h = $hashes[$v[1]]
+    $ec = [ECDsa]::Create([ECCurve]::CreateFromFriendlyName($v[0]))
+    $sig = $ec.SignData($msg, $h[0], [DSASignatureFormat]::Rfc3279DerSequence)
+    if (-not $ec.VerifyData($msg, $sig, $h[0], [DSASignatureFormat]::Rfc3279DerSequence)) {
+        throw 'ECDSA signature does not verify'
+    }
+    Emit-Bytes "k_ec${i}_spki" $ec.ExportSubjectPublicKeyInfo()
+    Emit-Bytes "k_ec${i}_sig" $sig
+    $rows += "    { $($h[1]), k_ec${i}_spki, sizeof k_ec${i}_spki, k_ec${i}_sig, sizeof k_ec${i}_sig },"
+    $ec.Dispose()
+    $i++
+}
+Emit ''
+Emit '/* Each signature is a DER Ecdsa-Sig-Value over the message "abc". */'
+Emit 'typedef struct fx_ec {'
+Emit '    wgt_hash_alg hash;'
+Emit '    const uint8_t *spki;'
+Emit '    size_t spki_len;'
+Emit '    const uint8_t *sig;'
+Emit '    size_t sig_len;'
+Emit '} fx_ec;'
+Emit ''
+Emit 'static const fx_ec k_ec_vectors[] = {'
 $rows | ForEach-Object { Emit $_ }
 Emit '};'
 Emit ''
@@ -435,6 +473,7 @@ $seeds = @{
     'x509/root.der'              = $root.RawData
     'x509/inter.der'             = $inter.RawData
     'x509/leaf.der'              = $leaf.RawData
+    'x509/ec.der'                = $ec.RawData
 }
 foreach ($s in $seeds.GetEnumerator()) {
     $path = Join-Path $corpus $s.Key

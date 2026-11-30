@@ -3,8 +3,10 @@
  * wgt_soft_pubkey.h - portable signature verification.
  *
  * RSASSA-PKCS1-v1_5 with RSA moduli from 512 to WGT_SOFT_RSA_MAX_BITS bits
- * and public exponents up to 64 bits. ECDSA and RSA-PSS are not offered
- * yet (WGT_E_UNSUPPORTED).
+ * and public exponents up to 64 bits, and ECDSA on P-256, P-384, and P-521
+ * with uncompressed public points. RSA-PSS and compressed points are not
+ * offered yet (WGT_E_UNSUPPORTED). A public point that is not on its curve
+ * is WGT_E_MALFORMED.
  *
  * Follows the core rules: no OS headers, no allocation, no floating point,
  * small stack frames; all working memory is the caller's scratch. Only

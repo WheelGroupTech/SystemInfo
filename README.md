@@ -4,10 +4,10 @@ Tools for analyzing entire systems running Windows, Linux, macOS, the BSDs,
 and Solaris. The first tool, `wgtscan`, finds every executable file on a
 system and identifies its format. Signature verification is under way:
 `wgtscan -s` checks embedded Authenticode signatures of PE files: the image
-hash, the signer's RSA signature, the certificate chain up to a trusted
-root, the timestamp, validity periods, and nested signatures (see
-[Signatures](#signatures)). ECDSA, Windows catalogs, Mach-O code
-signatures, and ELF signature schemes come next.
+hash, the signer's RSA or ECDSA signature, the certificate chain up to a
+trusted root, the timestamp, validity periods, and nested signatures (see
+[Signatures](#signatures)). Windows catalogs, Mach-O code signatures, and
+ELF signature schemes come next.
 
 All analysis code is portable C11 in one common core that compiles unchanged
 in user space and in kernel space.
@@ -33,7 +33,7 @@ include/wgt/              Core public headers
   wgt_authenticode.h      Embedded Authenticode signature checks
 core/                     Portable, OS-free, kernel-safe C (list in core/sources.cmake)
 crypto/                   Hash and signature providers (list in crypto/sources.cmake)
-  soft/                   Portable MD5, SHA-1, SHA-2, RSA verification, same rules as core/
+  soft/                   Portable MD5, SHA-1, SHA-2, RSA and ECDSA verification, same rules as core/
 pal/                      Platform abstraction layers
   include/wgt/wgt_pal.h   User-space PAL API
   win-user/               Win32
@@ -47,8 +47,8 @@ scripts/                  Developer scripts (remote macOS build over SSH)
 ```
 
 Planned: `pal/win-km`, `pal/linux-km`, `pal/netbsd-km`, ... (kernel PALs);
-more `crypto/` providers (CNG, Linux kernel crypto, CommonCrypto) and
-ECDSA; `core/elf`, `core/macho` parsers.
+more `crypto/` providers (CNG, Linux kernel crypto, CommonCrypto);
+`core/elf`, `core/macho` parsers.
 
 ## Rules for core/
 
@@ -165,7 +165,8 @@ in `nested_sigs`, with the same fields:
   with the public key of the certificate that the SignerInfo names
   (`signer`, `signer_key`). When it cannot be checked, `signer_ok_error`
   says why: `not_found` (no such certificate in the signature) or
-  `unsupported` (ECDSA and RSA-PSS for now). `code_signing` tells whether
+  `unsupported` (for now RSA-PSS, and EC keys given as compressed points).
+  ECDSA works on P-256, P-384, and P-521. `code_signing` tells whether
   that certificate's extended key usage includes code signing.
 - `chain_ok`: starting at the signer certificate, each certificate is
   signed by the next one (matched by name and key identifier), until a
@@ -225,8 +226,8 @@ in `nested_sigs`, with the same fields:
   but MD5 collisions are practical, so a match there is weak evidence.
 
 **What this does not check yet:** revocation and the Windows Disallowed
-store, the purposes a root is restricted to in the Windows store, ECDSA
-and RSA-PSS signers, and the lifetime-signing usage (with which Windows
+store, the purposes a root is restricted to in the Windows store, RSA-PSS
+signers, and the lifetime-signing usage (with which Windows
 ignores the timestamp). Only the certificates carried in the signature
 are used between the signer and a trusted root: Windows also looks in its
 intermediate (CA) store and downloads missing ones from the address in the
@@ -244,8 +245,8 @@ the two hash mismatches found are the two files `Get-AuthenticodeSignature`
 reports as `HashMismatch`, the files with `malformed` certificate tables are
 the ones it reports as `NotSigned`, and a random sample of 1,500 `digest_ok`
 files had no mismatch on the Windows side. Every signer signature verified
-except one ECDSA P-384 signer (`unsupported`), none failed, and every chain
-verified as far as the certificates carried allow. In a random sample of
+(one of them ECDSA P-384), and every chain verified as far as the
+certificates carried allow. In a random sample of
 1,000 verified files, all were `Valid` in Windows, and each of the 970 that
 Windows checked by embedded signature names the same signer; the other 30
 are also listed in a catalog, and Windows reports the catalog signer for
@@ -265,19 +266,20 @@ do not:
 - 19 lack an intermediate that the signature does not carry, which Windows
   found in its CA store or downloaded.
 
-166,049 of the signed files have a timestamp that verifies (1,093 of them
-`bare_digest`), 2 have one that does not (from an ECDSA authority), and 67
-have none. All 40,653 nested signatures verify. 166,044 signers were valid
-at their time. Of the 74 that were not:
+166,051 of the signed files have a timestamp that verifies (1,093 of them
+`bare_digest`, 2 from an ECDSA P-256 authority), and 67 have none. All
+40,653 nested signatures verify. 166,046 signers were valid at their time.
+Of the 72 that were not:
 - 52 have no timestamp, and their certificates have expired since.
-- 2 have the ECDSA timestamp, so they are judged at the time of the scan.
 - 20 were signed with certificates that had expired by the time of the
   timestamp. `Get-AuthenticodeSignature` agrees for those it checks by
   embedded signature.
 
-Without trusted roots, 80 were not valid: the other 6 chained through
+Before ECDSA and trusted roots, 80 were not valid. 6 chained through
 expired cross-certificates (4 signers, and the authorities of 2
-timestamps), and now end at a trusted root that was valid at the time.
+timestamps) and now end at a trusted root that was valid at the time, and
+2 had a timestamp from the ECDSA authority. `Get-AuthenticodeSignature`
+reports all 3 files with ECDSA signers or authorities as `Valid`.
 
 ## Status
 
