@@ -116,12 +116,24 @@ void wgt_bn_mont_mul(uint32_t *out, const uint32_t *a, const uint32_t *b, const 
     wgt_memcpy(out, t, limbs * sizeof *t);
 }
 
-/* By doubling 2^(bits - 1) until it reaches 2^(64 limbs). */
-void wgt_bn_mont_rr(uint32_t *x, const uint32_t *n, uint32_t bits, size_t limbs)
+/*
+ * R^2 = 2^(32 limbs) R. Doubling 2^(bits - 1) up to 2^e R, with e a small
+ * divisor of 32 limbs, then squaring in Montgomery form (each square takes
+ * 2^a R to 2^(2a) R) is far cheaper than doubling all the way: for a
+ * 4096-bit modulus, 64 doublings and 6 products instead of 4097 doublings.
+ */
+void wgt_bn_mont_rr(uint32_t *x, const uint32_t *n, uint32_t n0, uint32_t bits, size_t limbs,
+                    uint32_t *t)
 {
-    size_t i, k, steps = 64u * limbs - (bits - 1u);
+    size_t i, k, e = 32u * limbs, steps;
+    unsigned squares = 0;
     uint32_t carry, top;
 
+    while ((e & 1u) == 0 && e > 64u) {
+        e >>= 1;
+        squares++;
+    }
+    steps = 32u * limbs - (bits - 1u) + e; /* from 2^(bits - 1) to 2^e R */
     wgt_memset(x, 0, limbs * sizeof *x);
     x[(bits - 1u) / 32u] = 1u << ((bits - 1u) % 32u); /* < n, as n is odd and > 1 */
     for (k = 0; k < steps; k++) {
@@ -134,4 +146,6 @@ void wgt_bn_mont_rr(uint32_t *x, const uint32_t *n, uint32_t bits, size_t limbs)
         if (carry != 0 || wgt_bn_cmp(x, n, limbs) >= 0)
             (void)wgt_bn_sub(x, n, limbs);
     }
+    while (squares-- != 0)
+        wgt_bn_mont_mul(x, x, x, n, n0, t, limbs);
 }

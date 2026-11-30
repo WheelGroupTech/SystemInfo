@@ -32,7 +32,11 @@ uint32_t wgt_bn_mont_n0(uint32_t n0);
  */
 void wgt_bn_mont_mul(uint32_t *out, const uint32_t *a, const uint32_t *b, const uint32_t *n,
                      uint32_t n0, uint32_t *t, size_t limbs);
-/* x = R^2 mod n, for odd n > 1 of exactly bits bits. */
-void wgt_bn_mont_rr(uint32_t *x, const uint32_t *n, uint32_t bits, size_t limbs);
+/*
+ * x = R^2 mod n, for odd n > 1 of exactly bits bits, with n0 from
+ * wgt_bn_mont_n0. t holds limbs + 2 words.
+ */
+void wgt_bn_mont_rr(uint32_t *x, const uint32_t *n, uint32_t n0, uint32_t bits, size_t limbs,
+                    uint32_t *t);
 
 #endif /* WGT_SOFT_BN_H */

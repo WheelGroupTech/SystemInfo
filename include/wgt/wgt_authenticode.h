@@ -40,6 +40,9 @@ WGT_BEGIN_DECLS
 /* Signatures checked per file: the primary one and up to 7 nested ones. */
 #define WGT_AC_MAX_SIGS 8u
 
+/* Image hashes that can be asked for besides those the signatures name. */
+#define WGT_AC_MAX_IMAGE_ALGS 2u
+
 /* wgt_authenticode.flags */
 #define WGT_AC_SIGNED 0x01u /* the certificate table holds a PKCS#7 SignedData */
 
@@ -149,7 +152,32 @@ typedef struct wgt_authenticode {
     uint32_t nested;   /* nested signatures in the primary signer's unsigned attributes */
     uint32_t count;    /* entries of sig used: the primary, then nested ones in order */
     wgt_ac_sig sig[WGT_AC_MAX_SIGS];
+
+    /*
+     * The image hashes asked for in wgt_ac_params.image_algs, in the same
+     * order. image_status is WGT_OK when they were computed; otherwise
+     * why not (WGT_E_UNSUPPORTED when none was asked for, or for an
+     * algorithm the provider lacks or an image without a certificate
+     * directory entry; WGT_E_MALFORMED, WGT_E_IO, ...).
+     */
+    wgt_status image_status;
+    uint8_t image_digest[WGT_AC_MAX_IMAGE_ALGS][WGT_HASH_MAX_SIZE];
 } wgt_authenticode;
+
+/*
+ * Remembers certificate links already verified, so that a chain shared by
+ * many signatures (every Microsoft-signed file, every catalog) is verified
+ * once. store_fn is called after issuer's key is found to have signed
+ * cert (both whole DER certificates); lookup_fn must return true only for
+ * a pair stored before. It must compare the certificates exactly, or by a
+ * collision-resistant hash of each: a false match accepts a link that was
+ * never verified. Either function may be NULL.
+ */
+typedef struct wgt_ac_link_cache {
+    void *ctx;
+    bool (*lookup_fn)(void *ctx, wgt_span cert, wgt_span issuer);
+    void (*store_fn)(void *ctx, wgt_span cert, wgt_span issuer);
+} wgt_ac_link_cache;
 
 typedef struct wgt_ac_params {
     const wgt_hash_provider *hash;     /* required */
@@ -162,11 +190,24 @@ typedef struct wgt_ac_params {
     const wgt_trust_store *trust; /* NULL: trust is not checked. Otherwise a
                                      timestamp counts as VERIFIED only when its
                                      authority is TRUSTED too */
+
+    /*
+     * Image hashes to compute into wgt_authenticode.image_digest, as a
+     * catalog lists the image (WGT_HASH_NONE: none). They are computed
+     * whether or not the image is signed, in the same pass as the
+     * signatures' own. Without a certificate table, the image is hashed
+     * to its end and then zero-padded to a multiple of 8 bytes, as
+     * Windows does.
+     */
+    wgt_hash_alg image_algs[WGT_AC_MAX_IMAGE_ALGS];
+
+    const wgt_ac_link_cache *links; /* NULL: every certificate link is verified */
 } wgt_ac_params;
 
 /*
  * Checks the embedded signatures of the PE image r. An unsigned image
- * returns WGT_OK with flags and count 0. Fails with WGT_E_INVALID_ARG when
+ * returns WGT_OK with flags and count 0 (image hashes asked for are still
+ * computed). Fails with WGT_E_INVALID_ARG when
  * r is not a PE image, WGT_E_MALFORMED for a damaged certificate table,
  * and WGT_E_UNSUPPORTED for a certificate type other than PKCS#7; count
  * is then 0. Otherwise count is at least 1 and the result is

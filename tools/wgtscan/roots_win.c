@@ -6,15 +6,45 @@
  * the third-party roots Windows Update has delivered so far. Windows
  * downloads others from its root program on first use, so a root missing
  * here may still be trusted by Windows.
+ *
+ * Also where Windows keeps its catalogs: System32\CatRoot, one directory
+ * per catalog database.
  */
 #ifndef WIN32_LEAN_AND_MEAN
 #  define WIN32_LEAN_AND_MEAN
 #endif
 #include <windows.h>
 #include <wincrypt.h>
+#include <stdlib.h>
+#include <string.h>
 
 #include "wgt/wgt_pal.h"
+#include "wgt/wgt_text.h"
+#include "catalogs.h"
 #include "roots.h"
+
+char *catalogs_system_dir(void)
+{
+    static const char sub[] = "\\CatRoot";
+    wchar_t dir[MAX_PATH];
+    UINT n = GetSystemDirectoryW(dir, MAX_PATH);
+    size_t len;
+    char *out;
+
+    if (n == 0 || n >= MAX_PATH)
+        return NULL;
+    if (WGT_FAILED(wgt_wtf8_from_utf16((const uint16_t *)dir, n, NULL, 0, &len)))
+        return NULL;
+    out = (char *)malloc(len + sizeof sub);
+    if (out == NULL)
+        return NULL;
+    if (WGT_FAILED(wgt_wtf8_from_utf16((const uint16_t *)dir, n, out, len, &len))) {
+        free(out);
+        return NULL;
+    }
+    memcpy(out + len, sub, sizeof sub);
+    return out;
+}
 
 static wgt_status add_store(roots *r, HCERTSTORE store, size_t *added)
 {

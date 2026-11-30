@@ -4,8 +4,8 @@ using namespace System.Security.Cryptography.X509Certificates
 using namespace System.Security.Cryptography.Pkcs
 <#
 .SYNOPSIS
-Regenerates tests/data/fixtures.h: RSA and ECDSA test vectors and Authenticode-signed
-PE images made with Windows' own signtool.
+Regenerates tests/data/fixtures.h: RSA and ECDSA test vectors, Authenticode-signed
+PE images, and catalogs, made with Windows' own signtool and makecat.
 
 .DESCRIPTION
 Every key is created fresh in memory and thrown away; nothing is added to a
@@ -22,19 +22,23 @@ by .NET:
               token and the nested one a PKCS#9 countersignature, both made
               here with .NET by a time-stamping authority issued by the
               root, at FX_TS_TIME.
+  cat_v2/v1   catalogs (makecat, versions 2 and 1) listing an unsigned
+              image, rsa_chain's image, and a text file, signed by
+              rsa_chain's signer and timestamped like ts_nested.
 
 signtool can only timestamp through a network service, so the timestamps
 are added afterwards: the signature is decoded with SignedCms, the
 unsigned attributes are added, and the result is written back into the
 certificate table (which the image hash does not cover).
 
-Needs PowerShell 7 and signtool.exe from the Windows SDK.
+Needs PowerShell 7, and signtool.exe and makecat.exe from the Windows SDK.
 
 .EXAMPLE
 ./tests/data/make-fixtures.ps1
 #>
 param(
-    [string] $SignTool
+    [string] $SignTool,
+    [string] $MakeCat
 )
 
 $ErrorActionPreference = 'Stop'
@@ -46,6 +50,10 @@ if (-not $SignTool) {
         Where-Object FullName -match '\\x64\\' | Sort-Object FullName | Select-Object -Last 1 -ExpandProperty FullName
 }
 if (-not $SignTool) { throw 'signtool.exe not found; pass -SignTool.' }
+if (-not $MakeCat) {
+    $MakeCat = Join-Path (Split-Path -Parent $SignTool) 'makecat.exe'
+}
+if (-not (Test-Path $MakeCat)) { throw 'makecat.exe not found; pass -MakeCat.' }
 
 $work = Join-Path ([IO.Path]::GetTempPath()) "wgt-fixtures-$PID"
 New-Item -ItemType Directory -Force $work | Out-Null
@@ -433,6 +441,54 @@ $ecKey = [ECDsa]::Create([ECCurve]::CreateFromFriendlyName('nistP256'))
 $ec = New-Cert 'CN=SystemInfo Test EC Signer, O=SystemInfo Tests' $ecKey $null $null ([HashAlgorithmName]::SHA256) -CodeSigning
 $ecImage = Sign-Image 'ec_leaf' $ec @()
 
+# ---- Catalogs --------------------------------------------------------------
+
+# An unsigned image whose size is not a multiple of 8, so that its catalog
+# hash includes Windows' zero padding, and a file that is not a PE image.
+$plainImage = [byte[]]((New-Image) + [byte[]](0x53, 0x49, 0x6E, 0x66, 0x6F))
+$textFile = [Text.Encoding]::ASCII.GetBytes("SystemInfo catalog member`n")
+
+# A catalog made by makecat, signed by signtool as rsa_chain's images are,
+# with an RFC 3161 token added. Version 2 lists SHA-256 hashes, version 1
+# SHA-1.
+function New-Catalog([string] $name, [int] $version) {
+    $dir = Join-Path $work $name
+    New-Item -ItemType Directory -Force $dir | Out-Null
+    [IO.File]::WriteAllBytes((Join-Path $dir 'plain.exe'), $plainImage)
+    [IO.File]::WriteAllBytes((Join-Path $dir 'signed.exe'), $rsaImage)
+    [IO.File]::WriteAllBytes((Join-Path $dir 'member.txt'), $textFile)
+    $cat = Join-Path $dir "$name.cat"
+    $cdf = Join-Path $dir "$name.cdf"
+    $alg = if ($version -eq 2) { 'SHA256' } else { 'SHA1' }
+    @(
+        '[CatalogHeader]', "Name=$cat", "CatalogVersion=$version", "HashAlgorithms=$alg",
+        'PageHashes=false', '[CatalogFiles]',
+        "<hash>plain=$(Join-Path $dir 'plain.exe')",
+        "<hash>signed=$(Join-Path $dir 'signed.exe')",
+        "<hash>text=$(Join-Path $dir 'member.txt')"
+    ) | Set-Content -Encoding ascii $cdf
+    $log = & $MakeCat -v $cdf 2>&1
+    if ($LASTEXITCODE -ne 0) { throw "makecat failed for ${name}:`n$($log -join "`n")" }
+
+    $pfx = Join-Path $work "$name.pfx"
+    $pw = [Convert]::ToBase64String([RandomNumberGenerator]::GetBytes(18))
+    $coll = [X509Certificate2Collection]::new()
+    [void]$coll.Add($leaf)
+    foreach ($c in @($inter, $root)) { [void]$coll.Add([X509Certificate2]::new($c.RawData)) }
+    [IO.File]::WriteAllBytes($pfx, $coll.Export([X509ContentType]::Pfx, $pw))
+    $log = & $SignTool sign /fd sha256 /f $pfx /p $pw $cat 2>&1
+    if ($LASTEXITCODE -ne 0) { throw "signtool failed for ${name}:`n$($log -join "`n")" }
+
+    $cms = [SignedCms]::new()
+    $cms.Decode([IO.File]::ReadAllBytes($cat))
+    $token = New-Rfc3161Token $cms.SignerInfos[0].GetSignature() $tsa $tsTime
+    $cms.SignerInfos[0].AddUnsignedAttribute([AsnEncodedData]::new('1.3.6.1.4.1.311.3.3.1', $token))
+    return , $cms.Encode()
+}
+
+$catV2 = New-Catalog 'cat_v2' 2
+$catV1 = New-Catalog 'cat_v1' 1
+
 Emit '/* Signed with signtool; see make-fixtures.ps1 for the chains. */'
 Emit-Bytes 'k_pe_rsa_chain' $rsaImage
 Emit-Bytes 'k_pe_ec_leaf' $ecImage
@@ -459,6 +515,15 @@ Emit-Bytes 'k_cert_tsa' $tsa.RawData
 Emit-Bytes 'k_cert_old_root' $oldRoot.RawData
 Emit-Bytes 'k_cert_cross' $cross.RawData
 Emit-Bytes 'k_cert_ec' $ec.RawData
+Emit ''
+Emit '/* Catalogs made by makecat listing k_pe_plain (unsigned, its size not a'
+Emit '   multiple of 8), k_pe_rsa_chain, and k_cat_text, signed by signtool with'
+Emit '   rsa_chain''s signer, and timestamped at FX_TS_TIME. v2 lists SHA-256'
+Emit '   hashes, v1 SHA-1. */'
+Emit-Bytes 'k_pe_plain' $plainImage
+Emit-Bytes 'k_cat_text' $textFile
+Emit-Bytes 'k_cat_v2' $catV2
+Emit-Bytes 'k_cat_v1' $catV1
 
 Remove-Item -Recurse -Force $work
 
@@ -474,6 +539,8 @@ $seeds = @{
     'x509/inter.der'             = $inter.RawData
     'x509/leaf.der'              = $leaf.RawData
     'x509/ec.der'                = $ec.RawData
+    'catalog/v2.cat'             = $catV2
+    'catalog/v1.cat'             = $catV1
 }
 foreach ($s in $seeds.GetEnumerator()) {
     $path = Join-Path $corpus $s.Key

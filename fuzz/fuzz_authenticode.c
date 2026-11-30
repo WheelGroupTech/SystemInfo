@@ -5,7 +5,8 @@
  *
  * Each input is checked twice: without a trust store, and trusting every
  * piece of the input that is shaped like a DER SEQUENCE, so that the
- * certificates it carries also serve as anchors.
+ * certificates it carries also serve as anchors. The image hashes a
+ * catalog would list are asked for too.
  */
 #include <stdlib.h>
 #include <string.h>
@@ -88,6 +89,11 @@ static void check_result(const wgt_authenticode *ac, wgt_status st, bool trust)
         WGT_FUZZ_TRAP();
     for (i = 0; i < ac->count; i++) {
         const wgt_ac_sig *g = &ac->sig[i];
+        /* An image hash asked for is the one the signature's check computed. */
+        if (ac->image_status == WGT_OK && g->digest_len != 0 && WGT_SUCCEEDED(g->status) &&
+            g->digest_alg == WGT_HASH_SHA256 &&
+            memcmp(g->file_digest, ac->image_digest[0], g->digest_len) != 0)
+            WGT_FUZZ_TRAP();
         if (g->flags & WGT_AC_DIGEST_OK) {
             if (g->status != WGT_OK && g->status != WGT_E_UNSUPPORTED)
                 WGT_FUZZ_TRAP();
@@ -151,6 +157,8 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
     p.pubkey = wgt_soft_pubkey_provider();
     p.have_now = true;
     p.now = 1767225600; /* 2026-01-01 */
+    p.image_algs[0] = WGT_HASH_SHA256;
+    p.image_algs[1] = WGT_HASH_SHA1;
     st = wgt_authenticode_check(&m.reader, &g_heap, &p, &ac);
     check_result(&ac, st, false);
     if (!(ac.flags & WGT_AC_SIGNED))

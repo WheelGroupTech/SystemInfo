@@ -51,3 +51,7 @@ jobs:
         run: |
           cp -r fuzz/corpus/x509 corpus-x509
           ./build/fuzz/fuzz_x509 -max_total_time=60 -max_len=4096 corpus-x509
+      - name: Fuzz wgt_catalog_parse and wgt_catalog_verify for 1 minute
+        run: |
+          cp -r fuzz/corpus/catalog corpus-catalog
+          ./build/fuzz/fuzz_catalog -max_total_time=60 -max_len=8192 corpus-catalog

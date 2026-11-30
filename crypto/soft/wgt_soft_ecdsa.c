@@ -119,7 +119,7 @@ static void mod_init(wgt_ec_scratch *s, wgt_ec_mod *m, const uint8_t *be, size_t
 {
     wgt_bn_load_be(m->m, s->limbs, be, len);
     m->n0 = wgt_bn_mont_n0(m->m[0]);
-    wgt_bn_mont_rr(m->rr, m->m, bits, s->limbs);
+    wgt_bn_mont_rr(m->rr, m->m, m->n0, bits, s->limbs, s->t);
     wgt_memset(s->t, 0, sizeof s->t);
     s->t[0] = 1;
     wgt_memcpy(s->exp, s->t, sizeof s->exp);

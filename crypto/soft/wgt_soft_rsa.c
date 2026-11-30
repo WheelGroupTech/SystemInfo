@@ -118,7 +118,7 @@ wgt_status wgt_soft_rsa_verify(wgt_rsa_scratch *s, const wgt_pubkey *key, wgt_ha
         return WGT_E_BAD_SIGNATURE; /* representative out of range */
 
     n0 = wgt_bn_mont_n0(s->n[0]);
-    wgt_bn_mont_rr(s->rr, s->n, bits, limbs);
+    wgt_bn_mont_rr(s->rr, s->n, n0, bits, limbs, s->t);
     wgt_bn_mont_mul(s->base, s->acc, s->rr, s->n, n0, s->t, limbs); /* s R */
 
     /* Left-to-right square and multiply over the bits of e below the top one. */

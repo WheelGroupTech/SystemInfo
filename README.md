@@ -3,11 +3,11 @@
 Tools for analyzing entire systems running Windows, Linux, macOS, the BSDs,
 and Solaris. The first tool, `wgtscan`, finds every executable file on a
 system and identifies its format. Signature verification is under way:
-`wgtscan -s` checks embedded Authenticode signatures of PE files: the image
-hash, the signer's RSA or ECDSA signature, the certificate chain up to a
-trusted root, the timestamp, validity periods, and nested signatures (see
-[Signatures](#signatures)). Windows catalogs, Mach-O code signatures, and
-ELF signature schemes come next.
+`wgtscan -s` checks the Authenticode signatures of PE files, embedded or in
+a Windows catalog: the image hash, the signer's RSA or ECDSA signature, the
+certificate chain up to a trusted root, the timestamp, validity periods,
+and nested signatures (see [Signatures](#signatures)). Mach-O code
+signatures and ELF signature schemes come next.
 
 All analysis code is portable C11 in one common core that compiles unchanged
 in user space and in kernel space.
@@ -31,6 +31,7 @@ include/wgt/              Core public headers
   wgt_trust.h             Trust anchors (caller-supplied trusted certificates)
   wgt_pe.h                PE image layout (checksum, certificate table, sections)
   wgt_authenticode.h      Embedded Authenticode signature checks
+  wgt_catalog.h           Windows catalog files (.cat)
 core/                     Portable, OS-free, kernel-safe C (list in core/sources.cmake)
 crypto/                   Hash and signature providers (list in crypto/sources.cmake)
   soft/                   Portable MD5, SHA-1, SHA-2, RSA and ECDSA verification, same rules as core/
@@ -107,7 +108,7 @@ git remote add mac user@host:path/to/SystemInfo
 ## Running wgtscan
 
 ```sh
-wgtscan [-a] [-s [-T] [-t FILE]...] [-x] PATH...
+wgtscan [-a] [-s [-T] [-t FILE]... [-C] [-c PATH]...] [-x] PATH...
 ```
 
 Walks each path and prints one JSON object per line for every recognised
@@ -120,13 +121,19 @@ executable:
 ```
 
 - `-a` also reports unrecognised files; `-x` stays on one filesystem (Unix);
-  `-s` checks embedded Authenticode signatures of PE files (see
+  `-s` checks the Authenticode signatures of PE files (see
   [Signatures](#signatures); this reads every PE file in full).
 - With `-s`, the certificates in the Windows Root and AuthRoot stores are
   trusted. `-t FILE` also trusts the certificates in a PEM or DER file
   (repeatable), and `-T` leaves the system's out. There is no system store
   for Authenticode roots on other systems, so there they come from `-t`
   only.
+- With `-s`, the catalogs under `System32\CatRoot` are read first (on one
+  Windows 11 machine, 4,817 catalogs and 338 MB: about 10 seconds in a
+  release build), and each one's signature is checked once. `-c PATH` also
+  reads a catalog file, or every `*.cat` file under a directory
+  (repeatable), and `-C` leaves the system's out. Elsewhere catalogs come
+  from `-c` only, for checking a Windows image from another system.
 - Universal (fat) Mach-O files list every architecture in `slices`, in file
   order, with `arch` named as `lipo -archs` names it (`arm64e`, `x86_64h`,
   `i386`, ...). The top-level `machine` is the first slice and `subtype` is
@@ -156,7 +163,17 @@ in `nested_sigs`, with the same fields:
 
 - `signed` means the certificate table holds a PKCS#7 SignedData. Files
   signed only through a Windows catalog (most of `System32`) show
-  `"signed":false`; catalogs are not read yet.
+  `"signed":false` and a `catalog` object.
+- `catalog`: a catalog that lists the file's image hash (see below), with
+  that catalog's signature checked as an embedded one is: `file` names it,
+  `alg` is the hash it lists (`sha256`, or `sha1` in older catalogs), and
+  `listed` counts the catalogs that list the file when there is more than
+  one. Of those, the one reported is trusted if any is, then valid at its
+  time, then verified. `content_ok` means the signer's `messageDigest`
+  matches the list of hashes, so the signer signed this list; the signer,
+  chain, `trusted`, `valid`, and `timestamp` fields follow, as below. A file
+  can have both an embedded signature and a catalog;
+  `Get-AuthenticodeSignature` then reports the catalog's signer.
 - `digest_ok`: the Authenticode hash of the file equals the hash recorded
   in the signature. On a mismatch, `file_digest` gives the computed hash.
 - `content_ok`: the signer's `messageDigest` attribute matches the signed
@@ -237,7 +254,12 @@ needs them, so a root it would trust may not be in the stores yet.
 The image hash covers the file up to the certificate table, leaving out the
 PE checksum and the certificate directory entry. This is the linear method
 signtool uses. It also covers bytes between sections, which the 2008
-Authenticode specification leaves out, so tampering there is detected.
+Authenticode specification leaves out, so tampering there is detected. A
+catalog lists the same hash for a PE file; for one without a certificate
+table, the hash runs to the end of the file followed by zero bytes up to a
+multiple of 8, as Windows computes it (`makecat` agrees). Only PE files are
+looked up: a catalog's hashes of whole files (INF files, scripts, and other
+data) are not used.
 
 Checked against Windows on one Windows 11 machine (`System32` and both
 `Program Files` trees, 188,641 PE files, 166,118 with embedded signatures):
@@ -259,7 +281,8 @@ do not:
 - 219 are in catalogs, and Windows checks them by the catalog signature
   instead. Their embedded signatures come from test, internal, or
   retired roots (WDK test certificates, Microsoft Digital Media Authority
-  2005), or lack an intermediate.
+  2005), or lack an intermediate. With `-C`, every one of them is listed in
+  a catalog whose signature verifies and chains to a trusted root.
 - 80 are not in a catalog, and Windows does not trust them either: they
   end in Microsoft's test and partner roots, a vendor's test root, or other
   roots not in the stores.
@@ -280,6 +303,25 @@ expired cross-certificates (4 signers, and the authorities of 2
 timestamps) and now end at a trusted root that was valid at the time, and
 2 had a timestamp from the ECDSA authority. `Get-AuthenticodeSignature`
 reports all 3 files with ECDSA signers or authorities as `Valid`.
+
+A later scan of the same trees with `-C` (188,736 PE files) loaded 4,817
+system catalogs, all of which parse and have signatures that verify, chain
+to a trusted root, and were valid at their time. They hold 375,825 members,
+68,333 of them PE image hashes. 15,549 files are listed, 7,867 of which have
+no embedded signature. Every listed file is in a catalog that is trusted and
+valid. 10,857 are listed in more than one catalog. All 22,516 files without
+an embedded signature were also checked with `Get-AuthenticodeSignature`:
+- None of the 14,649 files that are not listed is `Valid` in Windows, so no
+  catalog entry was missed.
+- 7,852 of the 7,867 listed files are `Valid` with signature type `Catalog`.
+  In a sample of 60, Windows names the same signer.
+- The other 15 are `NotSigned` in `Get-AuthenticodeSignature`, but
+  `signtool verify /pa /a` finds each in the same catalog this reports and
+  verifies it. They are AMD drivers, a Goodix service, and Office's VSTA
+  assemblies.
+
+A sample of 60 of the 219 files with an embedded signature that is not
+trusted or not valid also showed `Valid` with type `Catalog`.
 
 ## Status
 

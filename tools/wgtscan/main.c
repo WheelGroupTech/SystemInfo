@@ -2,7 +2,7 @@
 /*
  * wgtscan - find executable files and report their formats as JSON lines.
  *
- *   wgtscan [-a] [-s [-T] [-t FILE]...] [-x] PATH...
+ *   wgtscan [-a] [-s [-T] [-t FILE]... [-C] [-c PATH]...] [-x] PATH...
  */
 #if defined(_WIN32)
 #  ifndef WIN32_LEAN_AND_MEAN
@@ -23,6 +23,8 @@
 #include "wgt/wgt_soft_hash.h"
 #include "wgt/wgt_soft_pubkey.h"
 #include "wgt/wgt_text.h"
+#include "catalogs.h"
+#include "links.h"
 #include "roots.h"
 #include "walk.h"
 
@@ -33,7 +35,11 @@ typedef struct scan {
     uint64_t sig_checked, sig_signed, sig_ok, sig_bad, sig_errors;
     uint64_t signer_ok, signer_bad, signer_unchecked, chain_ok, valid, expired;
     uint64_t ts_ok, ts_bad, ts_none, nested_checked, nested_ok, trusted, untrusted;
+    uint64_t cat_listed, cat_listed_unsigned, cat_ok, unsigned_unlisted, image_errors;
     const wgt_trust_store *trust; /* NULL: trust is not checked */
+    wgt_ac_params params;         /* for embedded signatures and catalogs alike */
+    catalogs cats;
+    links links;                  /* certificate links already verified */
 } scan;
 
 /* Writes s as a JSON string. Bytes that are not UTF-8 become U+FFFD;
@@ -228,6 +234,19 @@ static void print_timestamp(FILE *o, const wgt_ac_timestamp *ts)
     fputc('}', o);
 }
 
+/* The signer, timestamp, and signer count of a signature or catalog. */
+static void print_sig_signer(FILE *o, const wgt_ac_sig *g)
+{
+    print_signer(o, &g->signer, "code_signing", &g->certs);
+    if (g->signer.time_status == WGT_OK || g->signer.time_status == WGT_E_EXPIRED)
+        fprintf(o, ",\"valid_at\":\"%s\"",
+                (g->flags & WGT_AC_TIME_FROM_TS) ? "timestamp" : "now");
+    if (g->ts.kind != WGT_AC_TS_NONE)
+        print_timestamp(o, &g->ts);
+    if (g->signers > 1)
+        fprintf(o, ",\"signers\":%lu", (unsigned long)g->signers);
+}
+
 /* The fields of one signature; the caller opens and closes the object. */
 static void print_sig(FILE *o, const wgt_ac_sig *g)
 {
@@ -246,14 +265,84 @@ static void print_sig(FILE *o, const wgt_ac_sig *g)
         if (!ok && WGT_SUCCEEDED(g->status))
             print_hex(o, "file_digest", g->file_digest, g->digest_len);
     }
-    print_signer(o, &g->signer, "code_signing", &g->certs);
-    if (g->signer.time_status == WGT_OK || g->signer.time_status == WGT_E_EXPIRED)
-        fprintf(o, ",\"valid_at\":\"%s\"",
-                (g->flags & WGT_AC_TIME_FROM_TS) ? "timestamp" : "now");
-    if (g->ts.kind != WGT_AC_TS_NONE)
-        print_timestamp(o, &g->ts);
-    if (g->signers > 1)
-        fprintf(o, ",\"signers\":%lu", (unsigned long)g->signers);
+    print_sig_signer(o, g);
+}
+
+/* Ranks catalog signatures: trusted first, then valid, then the rest. */
+static unsigned cat_rank(const wgt_ac_sig *g)
+{
+    unsigned r = 0;
+
+    if (WGT_SUCCEEDED(g->status))
+        r += 1;
+    if (g->flags & WGT_AC_CONTENT_OK)
+        r += 2;
+    if (g->signer.flags & WGT_AC_S_SIG_OK)
+        r += 4;
+    if (g->signer.flags & WGT_AC_S_CHAIN_OK)
+        r += 8;
+    if (g->signer.flags & WGT_AC_S_VALID)
+        r += 16;
+    if (g->signer.flags & WGT_AC_S_TRUSTED)
+        r += 32;
+    return r;
+}
+
+/* True when a catalog's list, signer, and chain check out, and its trust when asked. */
+static bool cat_verified(const scan *s, const wgt_ac_sig *g)
+{
+    const uint32_t f = WGT_AC_S_SIG_OK | WGT_AC_S_CHAIN_OK | WGT_AC_S_VALID |
+                       (s->trust != NULL ? WGT_AC_S_TRUSTED : 0u);
+    return WGT_SUCCEEDED(g->status) && (g->flags & WGT_AC_CONTENT_OK) &&
+           (g->signer.flags & f) == f;
+}
+
+/*
+ * Looks up the image hashes in the catalogs and prints "catalog":{...}
+ * for the best-ranked catalog that lists the image, if any. Returns
+ * whether one did.
+ */
+static bool print_catalog(scan *s, FILE *o, const wgt_authenticode *ac)
+{
+    const cat_file *best = NULL;
+    const cat_entry *e;
+    wgt_hash_alg best_alg = WGT_HASH_NONE;
+    size_t i, j, n, total = 0;
+
+    if (ac->image_status != WGT_OK)
+        return false;
+    for (i = 0; i < WGT_AC_MAX_IMAGE_ALGS; i++) {
+        if (s->params.image_algs[i] == WGT_HASH_NONE)
+            continue;
+        n = catalogs_find(&s->cats, s->params.image_algs[i], ac->image_digest[i], &e);
+        for (j = 0; j < n; j++) {
+            const cat_file *f = &s->cats.files[e[j].file];
+            if (best == NULL || cat_rank(&f->sig) > cat_rank(&best->sig)) {
+                best = f;
+                best_alg = s->params.image_algs[i];
+            }
+        }
+        total += n;
+    }
+    if (best == NULL)
+        return false;
+    fputs(",\"catalog\":{\"file\":", o);
+    (void)json_str(o, best->path, strlen(best->path));
+    fprintf(o, ",\"alg\":\"%s\"", wgt_hash_name(best_alg));
+    if (total > 1)
+        fprintf(o, ",\"listed\":%llu", (unsigned long long)total);
+    if (WGT_SUCCEEDED(best->sig.status)) {
+        fprintf(o, ",\"signer_alg\":\"%s\"", wgt_hash_name(best->sig.signer_alg));
+        print_bool(o, "content_ok", (best->sig.flags & WGT_AC_CONTENT_OK) != 0);
+    }
+    if (best->sig.signers != 0)
+        print_sig_signer(o, &best->sig);
+    if (WGT_FAILED(best->sig.status))
+        fprintf(o, ",\"error\":\"%s\"", wgt_status_name(best->sig.status));
+    fputc('}', o);
+    if (cat_verified(s, &best->sig))
+        s->cat_ok++;
+    return true;
 }
 
 /* True when the hashes, the signer, and its chain all check out. */
@@ -301,18 +390,11 @@ static void print_authenticode(scan *s, FILE *o, const wgt_reader *rd)
     };
     static wgt_authenticode ac; /* several KiB; the walk is single-threaded */
     const wgt_ac_sig *g = &ac.sig[0], *n;
-    wgt_ac_params p;
     wgt_status st;
     uint32_t i;
     bool first = true;
 
-    memset(&p, 0, sizeof p);
-    p.hash = wgt_soft_hash_provider();
-    p.pubkey = wgt_soft_pubkey_provider();
-    p.have_now = true;
-    p.now = (int64_t)time(NULL);
-    p.trust = s->trust;
-    st = wgt_authenticode_check(rd, wgt_pal_heap(), &p, &ac);
+    st = wgt_authenticode_check(rd, wgt_pal_heap(), &s->params, &ac);
     s->sig_checked++;
     fputs(",\"authenticode\":{", o);
     fprintf(o, "\"signed\":%s", (ac.flags & WGT_AC_SIGNED) ? "true" : "false");
@@ -345,6 +427,19 @@ static void print_authenticode(scan *s, FILE *o, const wgt_reader *rd)
         }
         if (ac.entries > 1)
             fprintf(o, ",\"entries\":%lu", (unsigned long)ac.entries);
+    }
+    if (s->cats.count != 0) {
+        if (print_catalog(s, o, &ac)) {
+            s->cat_listed++;
+            if (!(ac.flags & WGT_AC_SIGNED))
+                s->cat_listed_unsigned++;
+        } else if (!(ac.flags & WGT_AC_SIGNED)) {
+            s->unsigned_unlisted++;
+        }
+        if (ac.image_status != WGT_OK) {
+            s->image_errors++;
+            fprintf(o, ",\"image_hash_error\":\"%s\"", wgt_status_name(ac.image_status));
+        }
     }
     if (ac.pe_flags != 0) {
         fputs(",\"pe_flags\":[", o);
@@ -434,15 +529,71 @@ static void on_entry(void *ctx, const char *path, const walk_entry *e)
 
 static void usage(void)
 {
-    fputs("usage: wgtscan [-a] [-s [-T] [-t FILE]...] [-x] PATH...\n"
+    fputs("usage: wgtscan [-a] [-s [-T] [-t FILE]... [-C] [-c PATH]...] [-x] PATH...\n"
           "  Walks each PATH and prints one JSON object per executable file.\n"
           "  -a       also report files whose format is not recognised\n"
-          "  -s       check embedded Authenticode signatures of PE files (reads whole\n"
-          "           files), trusting the system's root certificates (Windows)\n"
+          "  -s       check Authenticode signatures of PE files, embedded and in the\n"
+          "           system's catalogs (reads whole files), trusting the system's\n"
+          "           root certificates (Windows)\n"
           "  -t FILE  also trust the certificates in FILE (PEM or DER)\n"
           "  -T       do not trust the system's root certificates\n"
+          "  -c PATH  also use the catalog PATH, or the *.cat files under it\n"
+          "  -C       do not use the system's catalogs\n"
           "  -x       stay on the filesystem of each PATH (Unix)\n",
           stderr);
+}
+
+/* True for the options that take an argument. */
+static bool takes_arg(const char *opt)
+{
+    return strcmp(opt, "-t") == 0 || strcmp(opt, "-c") == 0;
+}
+
+/*
+ * Loads the catalogs: the system's unless no_system, then each -c PATH.
+ * Returns false after reporting a path that fails.
+ */
+static bool load_catalogs(scan *s, bool no_system, int argc, char **argv)
+{
+    size_t added = 0, total = 0, i;
+    uint64_t verified = 0;
+    wgt_status st;
+    int k;
+
+    if (!no_system) {
+        st = catalogs_load_system(&s->cats, &s->params, &added);
+        if (WGT_FAILED(st) && st != WGT_E_UNSUPPORTED)
+            fprintf(stderr, "wgtscan: system catalogs: %s\n", wgt_status_name(st));
+        if (st == WGT_E_NO_MEMORY)
+            return false;
+        total += added;
+    }
+    for (k = 1; k + 1 < argc; k++) {
+        if (strcmp(argv[k], "-c") != 0)
+            continue;
+        st = catalogs_load(&s->cats, argv[++k], &s->params, &added);
+        if (WGT_FAILED(st)) {
+            fprintf(stderr, "wgtscan: %s: %s\n", argv[k], wgt_status_name(st));
+            return false;
+        }
+        total += added;
+    }
+    catalogs_finish(&s->cats);
+    if (s->cats.count == 0 && s->cats.bad == 0)
+        return true;
+    for (i = 0; i < s->cats.count; i++)
+        if (cat_verified(s, &s->cats.files[i].sig))
+            verified++;
+    fprintf(stderr,
+            "wgtscan: %llu catalogs (%llu unusable), %llu members, %llu PE image hashes; "
+            "%llu signatures verified\n",
+            (unsigned long long)total, (unsigned long long)s->cats.bad,
+            (unsigned long long)s->cats.members, (unsigned long long)s->cats.n,
+            (unsigned long long)verified);
+    s->params.image_algs[0] = WGT_HASH_SHA256;
+    if (s->cats.sha1)
+        s->params.image_algs[1] = WGT_HASH_SHA1;
+    return true;
 }
 
 /*
@@ -480,11 +631,11 @@ static bool load_roots(roots *rt, bool no_system, int argc, char **argv)
 
 static int run(int argc, char **argv)
 {
-    scan s;
+    static scan s; /* holds the catalog index */
     walk_opts opts;
     roots rt;
-    int i, npaths = 0;
-    bool no_system = false;
+    int i, npaths = 0, rc;
+    bool no_system = false, no_catalogs = false;
 
     memset(&s, 0, sizeof s);
     memset(&opts, 0, sizeof opts);
@@ -496,7 +647,9 @@ static int run(int argc, char **argv)
             s.sigs = true;
         else if (strcmp(argv[i], "-T") == 0)
             no_system = true;
-        else if (strcmp(argv[i], "-t") == 0 && i + 1 < argc)
+        else if (strcmp(argv[i], "-C") == 0)
+            no_catalogs = true;
+        else if (takes_arg(argv[i]) && i + 1 < argc)
             i++;
         else if (strcmp(argv[i], "-x") == 0)
             opts.one_filesystem = true;
@@ -514,10 +667,23 @@ static int run(int argc, char **argv)
             return 2;
         }
         s.trust = rt.count != 0 && rt.subjects != NULL ? &rt.list.store : NULL;
+        s.params.hash = wgt_soft_hash_provider();
+        s.params.pubkey = wgt_soft_pubkey_provider();
+        s.params.have_now = true;
+        s.params.now = (int64_t)time(NULL);
+        s.params.trust = s.trust;
+        links_init(&s.links);
+        s.params.links = &s.links.cache;
+        if (!load_catalogs(&s, no_catalogs, argc, argv)) {
+            catalogs_free(&s.cats);
+            links_free(&s.links);
+            roots_free(&rt);
+            return 2;
+        }
     }
     for (i = 1; i < argc; i++) {
         wgt_status st;
-        if (strcmp(argv[i], "-t") == 0) {
+        if (takes_arg(argv[i])) {
             i++;
             continue;
         }
@@ -530,6 +696,8 @@ static int run(int argc, char **argv)
     }
     if (npaths == 0) {
         usage();
+        catalogs_free(&s.cats);
+        links_free(&s.links);
         roots_free(&rt);
         return 2;
     }
@@ -560,9 +728,20 @@ static int run(int argc, char **argv)
         if (s.trust != NULL)
             fprintf(stderr, "wgtscan: trust: %llu signers chain to a trusted root, %llu do not\n",
                     (unsigned long long)s.trusted, (unsigned long long)s.untrusted);
+        if (s.cats.count != 0)
+            fprintf(stderr,
+                    "wgtscan: catalogs: %llu files listed (%llu not otherwise signed), "
+                    "%llu of them by a verified catalog; %llu unsigned and not listed; "
+                    "%llu image hash errors\n",
+                    (unsigned long long)s.cat_listed, (unsigned long long)s.cat_listed_unsigned,
+                    (unsigned long long)s.cat_ok, (unsigned long long)s.unsigned_unlisted,
+                    (unsigned long long)s.image_errors);
     }
+    rc = s.errors ? 1 : 0;
+    catalogs_free(&s.cats);
+    links_free(&s.links);
     roots_free(&rt);
-    return s.errors ? 1 : 0;
+    return rc;
 }
 
 #if defined(_WIN32)

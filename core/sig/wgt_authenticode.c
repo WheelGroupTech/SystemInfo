@@ -13,6 +13,7 @@
 #include "wgt/wgt_der.h"
 #include "wgt/wgt_pe.h"
 #include "wgt/wgt_x509.h"
+#include "wgt_sig_int.h"
 
 #define READ_CHUNK (64u * 1024u)
 
@@ -114,6 +115,11 @@ static wgt_status parse_digest_alg(wgt_span *in, wgt_hash_alg *alg)
         if (wgt_der_oid_is(&oid, k_digest_oids[i].oid, k_digest_oids[i].len))
             *alg = k_digest_oids[i].alg;
     return WGT_OK;
+}
+
+wgt_status wgt_sig_digest_alg(wgt_span *in, wgt_hash_alg *alg)
+{
+    return parse_digest_alg(in, alg);
 }
 
 /* Attribute ::= SEQUENCE { attrType OID, attrValues SET OF ANY } */
@@ -271,6 +277,15 @@ static wgt_status parse_signed_data(wgt_span blob, const uint8_t *type, size_t t
     if (out->signers == 0)
         return WGT_E_MALFORMED;
     return parse_signer(signer.value, &out->signer);
+}
+
+wgt_status wgt_sig_content(wgt_span ci, const uint8_t *type, size_t type_len, wgt_span *content)
+{
+    cms_signed sd;
+
+    CHECK(parse_signed_data(ci, type, type_len, &sd));
+    *content = sd.content;
+    return WGT_OK;
 }
 
 /*
@@ -504,6 +519,20 @@ static bool check_signer(sig_work *w, const wgt_alloc *a, const wgt_ac_params *p
     return true;
 }
 
+/* Checks that w->cand issued w->cur, through p->links when given. */
+static wgt_status check_link(sig_work *w, const wgt_alloc *a, const wgt_ac_params *p)
+{
+    const wgt_ac_link_cache *c = p->links;
+    wgt_status st;
+
+    if (c != NULL && c->lookup_fn != NULL && c->lookup_fn(c->ctx, w->cur.whole, w->cand.whole))
+        return WGT_OK;
+    st = wgt_x509_check_issued(&w->cur, &w->cand, p->hash, p->pubkey, a);
+    if (st == WGT_OK && c != NULL && c->store_fn != NULL)
+        c->store_fn(c->ctx, w->cur.whole, w->cand.whole);
+    return st;
+}
+
 /*
  * Replaces w->cur with the certificate in certs that issued it. Candidates
  * must have w->cur's issuer as their subject and, when both key
@@ -530,7 +559,7 @@ static wgt_status find_issuer(sig_work *w, const wgt_alloc *a, const wgt_ac_para
             st = WGT_E_UNSUPPORTED;
             break;
         }
-        st = wgt_x509_check_issued(&w->cur, &w->cand, p->hash, p->pubkey, a);
+        st = check_link(w, a, p);
         if (st != WGT_OK)
             continue;
         if (!have_t || wgt_x509_valid_at(&w->cand, t) == WGT_OK) {
@@ -572,7 +601,7 @@ static bool find_anchor(sig_work *w, const wgt_alloc *a, const wgt_ac_params *p,
             continue;
         if (++w->checks > MAX_CHECKS)
             break;
-        if (wgt_x509_check_issued(&w->cur, &w->cand, p->hash, p->pubkey, a) != WGT_OK)
+        if (check_link(w, a, p) != WGT_OK)
             continue;
         if (!have_t || wgt_x509_valid_at(&w->cand, t) == WGT_OK) {
             *same = false;
@@ -796,25 +825,27 @@ static void init_signer(wgt_ac_signer *r)
 }
 
 /*
- * Checks everything about the signature ci except the image hash, which
- * is computed for all signatures at once. Returns false when ci does not
- * parse.
+ * Checks everything about the signature ci, a SignedData of content type
+ * type, except the image hash, which is computed for all signatures at
+ * once. For Authenticode's SpcIndirectDataContent, the image hash it
+ * records is read too. Returns false when ci does not parse.
  */
 static bool check_one(sig_work *w, const wgt_alloc *a, const wgt_ac_params *p, wgt_span ci,
-                      wgt_ac_sig *s)
+                      const uint8_t *type, size_t type_len, wgt_ac_sig *s)
 {
     uint8_t md[WGT_HASH_MAX_SIZE];
     wgt_span digest = wgt_span_make(NULL, 0);
     wgt_status st;
     bool have_t = p->have_now;
+    bool spc = type == oid_spc_indirect_data;
     int64_t t = p->now;
     size_t n;
 
     init_signer(&s->signer);
     init_signer(&s->ts.tsa);
     s->ts.status = WGT_E_NOT_FOUND;
-    st = parse_signed_data(ci, oid_spc_indirect_data, sizeof oid_spc_indirect_data, &w->sd);
-    if (WGT_SUCCEEDED(st))
+    st = parse_signed_data(ci, type, type_len, &w->sd);
+    if (WGT_SUCCEEDED(st) && spc)
         st = parse_spc(w->sd.content, &s->digest_alg, &digest);
     if (WGT_FAILED(st)) {
         s->status = st;
@@ -845,7 +876,9 @@ static bool check_one(sig_work *w, const wgt_alloc *a, const wgt_ac_params *p, w
     }
 
     n = wgt_hash_size(s->digest_alg);
-    if (n == 0) {
+    if (!spc) {
+        /* no image hash in this content */
+    } else if (n == 0) {
         st = WGT_E_UNSUPPORTED;
     } else if (digest.len != n) {
         st = WGT_E_MALFORMED;
@@ -855,6 +888,23 @@ static bool check_one(sig_work *w, const wgt_alloc *a, const wgt_ac_params *p, w
     }
     s->status = st;
     return true;
+}
+
+wgt_status wgt_sig_check(const wgt_alloc *a, const wgt_ac_params *p, wgt_span ci,
+                         const uint8_t *type, size_t type_len, wgt_ac_sig *out)
+{
+    sig_work *w;
+
+    wgt_memset(out, 0, sizeof *out);
+    w = (sig_work *)wgt_alloc_bytes(a, sizeof *w);
+    if (w == NULL) {
+        out->status = WGT_E_NO_MEMORY;
+        return out->status;
+    }
+    wgt_memset(w, 0, sizeof *w); /* the check budget starts at zero */
+    (void)check_one(w, a, p, ci, type, type_len, out);
+    wgt_free_bytes(a, w, sizeof *w);
+    return out->status;
 }
 
 /* ---- Certificate table ------------------------------------------------- */
@@ -898,8 +948,10 @@ static wgt_status walk_entries(const wgt_reader *r, const wgt_pe_image *pe,
 /* ---- Image hash -------------------------------------------------------- */
 
 /*
- * Hashes [0, cert_off) minus CheckSum (4 bytes) and the certificate
- * directory entry (8 bytes), with each of algs[0..nalgs) in one pass.
+ * Hashes [0, end) minus CheckSum (4 bytes) and the certificate directory
+ * entry (8 bytes), then pad zero bytes, with each of algs[0..nalgs) in one
+ * pass. end is the certificate table's offset, or the file size when
+ * there is none.
  *
  * This is the linear form used by signtool and osslsigncode. The 2008
  * specification instead hashes the headers, then each section in file
@@ -909,23 +961,27 @@ static wgt_status walk_entries(const wgt_reader *r, const wgt_pe_image *pe,
  */
 static wgt_status image_digests(const wgt_reader *r, const wgt_alloc *a,
                                 const wgt_hash_provider *hp, const wgt_pe_image *pe,
-                                const wgt_hash_alg *algs, size_t nalgs,
-                                uint8_t (*digests)[WGT_HASH_MAX_SIZE])
+                                uint64_t end, size_t pad, const wgt_hash_alg *algs,
+                                size_t nalgs, uint8_t (*digests)[WGT_HASH_MAX_SIZE])
 {
+    static const uint8_t zeros[8] = { 0 };
     uint64_t from[3], to[3], off;
     uint8_t *buf, *states;
     size_t n, i, states_size;
     unsigned k;
     wgt_status st = WGT_OK;
 
-    if (pe->checksum_off + 4 > pe->secdir_off || pe->secdir_off + 8 > pe->cert_off)
+    if (pe->secdir_off == 0)
+        return WGT_E_UNSUPPORTED; /* no certificate directory entry to leave out */
+    if (pe->checksum_off + 4 > pe->secdir_off || pe->secdir_off + 8 > end ||
+        pad > sizeof zeros)
         return WGT_E_MALFORMED;
     from[0] = 0;
     to[0] = pe->checksum_off;
     from[1] = pe->checksum_off + 4;
     to[1] = pe->secdir_off;
     from[2] = pe->secdir_off + 8;
-    to[2] = pe->cert_off;
+    to[2] = end;
 
     states_size = hp->state_size * nalgs; /* nalgs <= WGT_AC_MAX_SIGS */
     buf = (uint8_t *)wgt_alloc_bytes(a, READ_CHUNK);
@@ -949,6 +1005,8 @@ static wgt_status image_digests(const wgt_reader *r, const wgt_alloc *a,
                 st = hp->update_fn(hp->ctx, states + i * hp->state_size, buf, n);
         }
     }
+    for (i = 0; i < nalgs && pad != 0 && WGT_SUCCEEDED(st); i++)
+        st = hp->update_fn(hp->ctx, states + i * hp->state_size, zeros, pad);
     for (i = 0; i < nalgs; i++) {
         if (WGT_SUCCEEDED(st))
             st = hp->final_fn(hp->ctx, states + i * hp->state_size, digests[i],
@@ -972,14 +1030,19 @@ static size_t alg_index(const wgt_hash_alg *algs, size_t n, wgt_hash_alg alg)
     return i;
 }
 
-/* Hashes the image once for each algorithm the signatures use, and compares. */
+/*
+ * Hashes the image to end once for each algorithm the signatures use and
+ * each in p->image_algs, compares the signatures' hashes, and stores the
+ * others in out->image_digest.
+ */
 static void check_image_hashes(const wgt_reader *r, const wgt_alloc *a,
-                               const wgt_hash_provider *hp, const wgt_pe_image *pe,
-                               wgt_authenticode *out)
+                               const wgt_ac_params *p, const wgt_pe_image *pe, uint64_t end,
+                               size_t pad, wgt_authenticode *out)
 {
-    wgt_hash_alg algs[WGT_AC_MAX_SIGS];
+    wgt_hash_alg algs[WGT_AC_MAX_SIGS + WGT_AC_MAX_IMAGE_ALGS];
     uint8_t (*digests)[WGT_HASH_MAX_SIZE];
     size_t nalgs = 0, i, j, size;
+    bool want = false;
     wgt_ac_sig *s;
     wgt_status st;
 
@@ -987,11 +1050,32 @@ static void check_image_hashes(const wgt_reader *r, const wgt_alloc *a,
         if (out->sig[i].digest_len != 0 &&
             alg_index(algs, nalgs, out->sig[i].digest_alg) == nalgs)
             algs[nalgs++] = out->sig[i].digest_alg;
+    for (i = 0; i < WGT_AC_MAX_IMAGE_ALGS; i++) {
+        if (p->image_algs[i] == WGT_HASH_NONE)
+            continue;
+        want = true;
+        if (wgt_hash_size(p->image_algs[i]) == 0) {
+            out->image_status = WGT_E_UNSUPPORTED;
+            want = false;
+            break;
+        }
+        if (alg_index(algs, nalgs, p->image_algs[i]) == nalgs)
+            algs[nalgs++] = p->image_algs[i];
+    }
     if (nalgs == 0)
         return;
     size = nalgs * WGT_HASH_MAX_SIZE;
     digests = (uint8_t (*)[WGT_HASH_MAX_SIZE])wgt_alloc_bytes(a, size);
-    st = digests == NULL ? WGT_E_NO_MEMORY : image_digests(r, a, hp, pe, algs, nalgs, digests);
+    st = digests == NULL ? WGT_E_NO_MEMORY
+                         : image_digests(r, a, p->hash, pe, end, pad, algs, nalgs, digests);
+    if (want) {
+        out->image_status = st;
+        for (i = 0; i < WGT_AC_MAX_IMAGE_ALGS && WGT_SUCCEEDED(st); i++)
+            if (p->image_algs[i] != WGT_HASH_NONE)
+                wgt_memcpy(out->image_digest[i],
+                           digests[alg_index(algs, nalgs, p->image_algs[i])],
+                           wgt_hash_size(p->image_algs[i]));
+    }
     for (i = 0; i < out->count; i++) {
         s = &out->sig[i];
         if (s->digest_len == 0)
@@ -1011,10 +1095,12 @@ static void check_image_hashes(const wgt_reader *r, const wgt_alloc *a,
 
 /* ---- Entry point ------------------------------------------------------- */
 
-/* Checks the primary signature in blob and the signatures nested in it. */
-static wgt_status check_signatures(const wgt_reader *r, const wgt_alloc *a,
-                                   const wgt_ac_params *p, const wgt_pe_image *pe,
-                                   wgt_span blob, wgt_authenticode *out)
+/*
+ * Checks the primary signature in blob and the signatures nested in it,
+ * all but their image hashes.
+ */
+static wgt_status check_signatures(const wgt_alloc *a, const wgt_ac_params *p, wgt_span blob,
+                                   wgt_authenticode *out)
 {
     wgt_der_elem type, e;
     wgt_span attrs, values;
@@ -1027,7 +1113,8 @@ static wgt_status check_signatures(const wgt_reader *r, const wgt_alloc *a,
         return WGT_E_NO_MEMORY;
     }
     wgt_memset(w, 0, sizeof *w); /* the check budget starts at zero */
-    if (check_one(w, a, p, blob, &out->sig[0])) {
+    if (check_one(w, a, p, blob, oid_spc_indirect_data, sizeof oid_spc_indirect_data,
+                  &out->sig[0])) {
         out->flags |= WGT_AC_SIGNED;
         /* All nested signatures sit in the primary signer's unsigned attributes. */
         attrs = w->sd.signer.unsigned_attrs;
@@ -1037,40 +1124,26 @@ static wgt_status check_signatures(const wgt_reader *r, const wgt_alloc *a,
             while (values.len != 0 && WGT_SUCCEEDED(wgt_der_read(&values, &e))) {
                 out->nested++;
                 if (out->count < WGT_AC_MAX_SIGS)
-                    (void)check_one(w, a, p, e.whole, &out->sig[out->count++]);
+                    (void)check_one(w, a, p, e.whole, oid_spc_indirect_data,
+                                    sizeof oid_spc_indirect_data, &out->sig[out->count++]);
             }
         }
-        check_image_hashes(r, a, p->hash, pe, out);
     }
     wgt_free_bytes(a, w, sizeof *w);
     return out->sig[0].status;
 }
 
-wgt_status wgt_authenticode_check(const wgt_reader *r, const wgt_alloc *a,
-                                  const wgt_ac_params *p, wgt_authenticode *out)
+/* Reads the certificate table and checks the signatures in it. */
+static wgt_status check_table(const wgt_reader *r, const wgt_alloc *a, const wgt_ac_params *p,
+                              const wgt_pe_image *pe, wgt_authenticode *out)
 {
-    wgt_pe_image pe;
     uint32_t first_len = 0;
     uint16_t rev = 0, type = 0;
     uint8_t *blob;
     size_t blob_len;
     wgt_status st;
 
-    if (out == NULL)
-        return WGT_E_INVALID_ARG;
-    wgt_memset(out, 0, sizeof *out);
-    if (r == NULL || a == NULL || p == NULL || p->hash == NULL ||
-        (p->trust != NULL && p->trust->find_fn == NULL))
-        return WGT_E_INVALID_ARG;
-
-    CHECK(wgt_pe_parse(r, &pe));
-    out->pe_flags = pe.flags;
-    if (pe.cert_size == 0)
-        return WGT_OK; /* no embedded signature */
-    if (pe.flags & WGT_PE_F_CERT_RANGE)
-        return WGT_E_MALFORMED;
-
-    CHECK(walk_entries(r, &pe, &out->entries, &first_len, &rev, &type));
+    CHECK(walk_entries(r, pe, &out->entries, &first_len, &rev, &type));
     if ((rev != WIN_CERT_REVISION_2_0 && rev != WIN_CERT_REVISION_1_0) ||
         type != WIN_CERT_TYPE_PKCS_SIGNED_DATA)
         return WGT_E_UNSUPPORTED;
@@ -1083,9 +1156,44 @@ wgt_status wgt_authenticode_check(const wgt_reader *r, const wgt_alloc *a,
     blob = (uint8_t *)wgt_alloc_bytes(a, blob_len);
     if (blob == NULL)
         return WGT_E_NO_MEMORY;
-    st = wgt_reader_read_exact(r, (uint64_t)pe.cert_off + 8u, blob, blob_len);
+    st = wgt_reader_read_exact(r, (uint64_t)pe->cert_off + 8u, blob, blob_len);
     if (WGT_SUCCEEDED(st))
-        st = check_signatures(r, a, p, &pe, wgt_span_make(blob, blob_len), out);
+        st = check_signatures(a, p, wgt_span_make(blob, blob_len), out);
     wgt_free_bytes(a, blob, blob_len);
+    return st;
+}
+
+wgt_status wgt_authenticode_check(const wgt_reader *r, const wgt_alloc *a,
+                                  const wgt_ac_params *p, wgt_authenticode *out)
+{
+    wgt_pe_image pe;
+    wgt_status st;
+
+    if (out == NULL)
+        return WGT_E_INVALID_ARG;
+    wgt_memset(out, 0, sizeof *out);
+    out->image_status = WGT_E_UNSUPPORTED; /* until computed */
+    if (r == NULL || a == NULL || p == NULL || p->hash == NULL ||
+        (p->trust != NULL && p->trust->find_fn == NULL))
+        return WGT_E_INVALID_ARG;
+
+    st = wgt_pe_parse(r, &pe);
+    if (WGT_FAILED(st)) {
+        out->image_status = st;
+        return st;
+    }
+    out->pe_flags = pe.flags;
+    if (pe.cert_size == 0) {
+        /* No embedded signature. As Windows hashes such an image for a
+         * catalog, it is padded to a multiple of 8 bytes. */
+        check_image_hashes(r, a, p, &pe, r->size, (size_t)((8u - r->size % 8u) % 8u), out);
+        return WGT_OK;
+    }
+    if (pe.flags & WGT_PE_F_CERT_RANGE) {
+        out->image_status = WGT_E_MALFORMED;
+        return WGT_E_MALFORMED;
+    }
+    st = check_table(r, a, p, &pe, out);
+    check_image_hashes(r, a, p, &pe, pe.cert_off, 0, out);
     return st;
 }
