@@ -109,11 +109,30 @@ static void ec_spki(dbuf *o, const uint8_t *alg_oid, size_t alg_len, const uint8
     tlv(o, 0x30, &body);
 }
 
+static wgt_status verify_pss(const wgt_pubkey *key, wgt_hash_alg alg, wgt_hash_alg mgf,
+                             uint32_t salt, const uint8_t *digest, wgt_span sig)
+{
+    wgt_sig_alg a;
+
+    a.scheme = WGT_SIG_RSA_PSS;
+    a.hash = alg;
+    a.mgf_hash = mgf;
+    a.salt_len = salt;
+    return wgt_pubkey_verify(wgt_soft_pubkey_provider(), &wgt_test_heap, key, &a, digest,
+                             wgt_hash_size(alg), sig);
+}
+
+/* PSS uses the message hash for MGF1 and a salt of its length, as CNG signs. */
 static wgt_status verify(const wgt_pubkey *key, wgt_sig_scheme scheme, wgt_hash_alg alg,
                          const uint8_t *digest, wgt_span sig)
 {
-    return wgt_pubkey_verify(wgt_soft_pubkey_provider(), &wgt_test_heap, key, scheme, alg,
-                             digest, wgt_hash_size(alg), sig);
+    wgt_sig_alg a;
+
+    a.scheme = scheme;
+    a.hash = a.mgf_hash = alg;
+    a.salt_len = (uint32_t)wgt_hash_size(alg);
+    return wgt_pubkey_verify(wgt_soft_pubkey_provider(), &wgt_test_heap, key, &a, digest,
+                             wgt_hash_size(alg), sig);
 }
 
 static void digest_abc(wgt_hash_alg alg, uint8_t *d)
@@ -176,6 +195,110 @@ static void test_rsa_vectors(void)
             WGT_CHECK(verify(&key, WGT_SIG_RSA_PKCS1, v->hash, d,
                              wgt_span_make(v->sig + 1, v->sig_len - 1)) == WGT_OK);
     }
+}
+
+/*
+ * An OpenSSL RSASSA-PSS signature over "abc" with a 1025-bit modulus, whose
+ * encoded message is a byte shorter than the modulus: SHA-256, MGF1 with
+ * SHA-1, and no salt. e = 65537.
+ */
+static const uint8_t k_pss1025_n[129] = {
+    0x01, 0xa9, 0x2a, 0x19, 0x78, 0xfc, 0xaa, 0xdf, 0xd4, 0x98, 0xde, 0x92,
+    0xf5, 0x03, 0x51, 0xb1, 0x46, 0xb2, 0x68, 0xe2, 0x35, 0x19, 0x52, 0xa4,
+    0xb6, 0x2d, 0x96, 0x58, 0x8f, 0x5a, 0xcb, 0xe6, 0x08, 0xa7, 0x49, 0x51,
+    0x87, 0x50, 0x31, 0x84, 0xff, 0x8b, 0xe9, 0x1b, 0xcd, 0x21, 0xc1, 0x22,
+    0x11, 0xe7, 0x97, 0x14, 0x26, 0x70, 0x5a, 0xbb, 0xba, 0xf3, 0x89, 0x60,
+    0x17, 0xc0, 0x14, 0x30, 0x96, 0x43, 0x61, 0x9a, 0xaf, 0x66, 0xff, 0x98,
+    0x18, 0xf9, 0x07, 0xbe, 0x9d, 0x4f, 0xf0, 0x94, 0xe8, 0x30, 0x24, 0x4e,
+    0x69, 0x5b, 0x2c, 0xe0, 0x65, 0xee, 0x40, 0x26, 0x8b, 0x7a, 0xad, 0x54,
+    0xe5, 0xfd, 0xda, 0x85, 0xcd, 0xa1, 0x6d, 0xc5, 0x4e, 0xa1, 0xfc, 0x2a,
+    0xce, 0xaf, 0xd8, 0x9e, 0x05, 0x1f, 0x11, 0xee, 0x2f, 0xf3, 0x79, 0x0f,
+    0x93, 0x3c, 0x08, 0x9d, 0x75, 0x72, 0x4c, 0x34, 0x55,
+};
+static const uint8_t k_pss1025_sig[129] = {
+    0x00, 0xcf, 0xd1, 0xac, 0x9f, 0xf4, 0xe1, 0xe9, 0x5e, 0xca, 0xf1, 0x63,
+    0x6d, 0x2d, 0x2a, 0xb6, 0x80, 0xeb, 0x0f, 0x6d, 0xa3, 0x65, 0xd4, 0xf7,
+    0xd0, 0x25, 0x7c, 0x5e, 0x37, 0xff, 0xce, 0xa4, 0xa9, 0x8a, 0xfb, 0x73,
+    0x3c, 0x8f, 0x55, 0x46, 0xf9, 0xaf, 0x04, 0x3c, 0xef, 0x6a, 0x70, 0xfb,
+    0xef, 0x11, 0x1f, 0x2f, 0xe8, 0x0d, 0x8a, 0x9b, 0x0b, 0xca, 0x50, 0x57,
+    0xb6, 0x63, 0x65, 0x02, 0xca, 0x49, 0x77, 0xfe, 0x75, 0x3a, 0x76, 0x54,
+    0x49, 0xda, 0x08, 0x6c, 0x51, 0xd7, 0x94, 0x45, 0xf5, 0x54, 0x53, 0x1e,
+    0xff, 0x50, 0x2e, 0x94, 0x39, 0x38, 0xa5, 0xde, 0xdd, 0x98, 0x78, 0x67,
+    0x12, 0x62, 0x94, 0x08, 0xb4, 0x6b, 0x08, 0x8b, 0x72, 0x95, 0x89, 0xb2,
+    0x8d, 0x82, 0x86, 0x5b, 0xc7, 0x2b, 0x52, 0x4f, 0x17, 0x4b, 0xbb, 0xa5,
+    0x78, 0x5f, 0xcc, 0xa4, 0xa4, 0x6e, 0x90, 0xa0, 0x12,
+};
+
+static void test_rsa_pss(void)
+{
+    static uint8_t sig[1100];
+    uint8_t d[WGT_HASH_MAX_SIZE];
+    wgt_pubkey key;
+    wgt_span s;
+    size_t i;
+    uint32_t hl;
+
+    for (i = 0; i < WGT_ARRAY_COUNT(k_rsa_vectors); i++) {
+        const fx_rsa *v = &k_rsa_vectors[i];
+
+        s = wgt_span_make(v->pss, v->pss_len);
+        hl = (uint32_t)wgt_hash_size(v->hash);
+        memset(&key, 0, sizeof key);
+        key.type = WGT_KEY_RSA;
+        key.n = wgt_span_make(v->n, v->n_len);
+        key.e = wgt_span_make(v->e, v->e_len);
+        key.bits = v->bits;
+        digest_abc(v->hash, d);
+        {
+            wgt_status st = verify(&key, WGT_SIG_RSA_PSS, v->hash, d, s);
+            WGT_CHECK(st == WGT_OK);
+            if (st != WGT_OK)
+                fprintf(stderr, "  rsa%u pss: %s\n", v->bits, wgt_status_name(st));
+        }
+
+        /* Each part counts: digest, signature, salt length, MGF1 hash, scheme. */
+        d[0] ^= 1;
+        WGT_CHECK(verify(&key, WGT_SIG_RSA_PSS, v->hash, d, s) == WGT_E_BAD_SIGNATURE);
+        d[0] ^= 1;
+        memcpy(sig, v->pss, v->pss_len);
+        sig[v->pss_len / 2] ^= 1;
+        WGT_CHECK(verify(&key, WGT_SIG_RSA_PSS, v->hash, d, wgt_span_make(sig, v->pss_len)) ==
+                  WGT_E_BAD_SIGNATURE);
+        WGT_CHECK(verify_pss(&key, v->hash, v->hash, hl - 1, d, s) == WGT_E_BAD_SIGNATURE);
+        WGT_CHECK(verify_pss(&key, v->hash, v->hash, hl + 1, d, s) == WGT_E_BAD_SIGNATURE);
+        WGT_CHECK(verify_pss(&key, v->hash, v->hash, 0, d, s) == WGT_E_BAD_SIGNATURE);
+        WGT_CHECK(verify_pss(&key, v->hash, v->hash, 100000, d, s) == WGT_E_BAD_SIGNATURE);
+        WGT_CHECK(verify_pss(&key, v->hash,
+                             v->hash == WGT_HASH_SHA1 ? WGT_HASH_SHA256 : WGT_HASH_SHA1, hl, d,
+                             s) == WGT_E_BAD_SIGNATURE);
+        WGT_CHECK(verify(&key, WGT_SIG_RSA_PKCS1, v->hash, d, s) == WGT_E_BAD_SIGNATURE);
+        WGT_CHECK(verify(&key, WGT_SIG_RSA_PSS, v->hash, d, wgt_span_make(v->sig, v->sig_len)) ==
+                  WGT_E_BAD_SIGNATURE);
+        WGT_CHECK(verify(&key, WGT_SIG_RSA_PSS, v->hash, d, key.n) == WGT_E_BAD_SIGNATURE);
+
+        /* A key for PSS only takes no PKCS#1 v1.5 signature. */
+        key.pss_only = true;
+        WGT_CHECK(verify(&key, WGT_SIG_RSA_PSS, v->hash, d, s) == WGT_OK);
+        WGT_CHECK(verify(&key, WGT_SIG_RSA_PKCS1, v->hash, d, wgt_span_make(v->sig, v->sig_len)) ==
+                  WGT_E_BAD_SIGNATURE);
+    }
+
+    memset(&key, 0, sizeof key);
+    key.type = WGT_KEY_RSA;
+    key.n = wgt_span_make(k_pss1025_n, sizeof k_pss1025_n);
+    key.e = wgt_span_make("\x01\x00\x01", 3);
+    key.bits = 1025;
+    s = wgt_span_make(k_pss1025_sig, sizeof k_pss1025_sig);
+    digest_abc(WGT_HASH_SHA256, d);
+    WGT_CHECK(verify_pss(&key, WGT_HASH_SHA256, WGT_HASH_SHA1, 0, d, s) == WGT_OK);
+    WGT_CHECK(verify_pss(&key, WGT_HASH_SHA256, WGT_HASH_SHA256, 0, d, s) == WGT_E_BAD_SIGNATURE);
+    WGT_CHECK(verify_pss(&key, WGT_HASH_SHA256, WGT_HASH_SHA1, 1, d, s) == WGT_E_BAD_SIGNATURE);
+    d[31] ^= 1;
+    WGT_CHECK(verify_pss(&key, WGT_HASH_SHA256, WGT_HASH_SHA1, 0, d, s) == WGT_E_BAD_SIGNATURE);
+
+    /* The helper wants an MGF1 hash. */
+    digest_abc(WGT_HASH_SHA256, d);
+    WGT_CHECK(verify_pss(&key, WGT_HASH_SHA256, WGT_HASH_NONE, 0, d, s) == WGT_E_INVALID_ARG);
 }
 
 /* The bare-digest form, with no DigestInfo, verifies only as that scheme. */
@@ -255,17 +378,25 @@ static void test_rsa_limits(void)
     key.n = wgt_span_make(v->n, v->n_len);
 
     /* Schemes the provider does not offer, or that do not fit the key. */
-    WGT_CHECK(verify(&key, WGT_SIG_RSA_PSS, v->hash, d, s) == WGT_E_UNSUPPORTED);
     WGT_CHECK(verify(&key, WGT_SIG_ECDSA, v->hash, d, s) == WGT_E_INVALID_ARG);
     key.type = WGT_KEY_EC;
     WGT_CHECK(verify(&key, WGT_SIG_ECDSA, v->hash, d, s) == WGT_E_UNSUPPORTED);
     key.type = WGT_KEY_RSA;
 
     /* The helper checks the digest length against the hash. */
-    WGT_CHECK(wgt_pubkey_verify(wgt_soft_pubkey_provider(), &wgt_test_heap, &key,
-                                WGT_SIG_RSA_PKCS1, v->hash, d, 20, s) == WGT_E_INVALID_ARG);
-    WGT_CHECK(wgt_pubkey_verify(NULL, &wgt_test_heap, &key, WGT_SIG_RSA_PKCS1, v->hash, d,
-                                wgt_hash_size(v->hash), s) == WGT_E_INVALID_ARG);
+    {
+        wgt_sig_alg a;
+
+        memset(&a, 0, sizeof a);
+        a.scheme = WGT_SIG_RSA_PKCS1;
+        a.hash = v->hash;
+        WGT_CHECK(wgt_pubkey_verify(wgt_soft_pubkey_provider(), &wgt_test_heap, &key, &a, d,
+                                    20, s) == WGT_E_INVALID_ARG);
+        WGT_CHECK(wgt_pubkey_verify(NULL, &wgt_test_heap, &key, &a, d, wgt_hash_size(v->hash),
+                                    s) == WGT_E_INVALID_ARG);
+        WGT_CHECK(wgt_pubkey_verify(wgt_soft_pubkey_provider(), &wgt_test_heap, &key, NULL, d,
+                                    wgt_hash_size(v->hash), s) == WGT_E_INVALID_ARG);
+    }
 }
 
 /* Builds SEQUENCE { INTEGER r, INTEGER s } from raw big-endian values. */
@@ -445,6 +576,7 @@ static void test_spki(void)
 void test_pubkey(void)
 {
     test_rsa_vectors();
+    test_rsa_pss();
     test_rsa_bare();
     test_rsa_limits();
     test_ec_vectors();

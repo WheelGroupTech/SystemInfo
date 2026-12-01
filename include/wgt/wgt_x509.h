@@ -50,6 +50,8 @@ typedef struct wgt_x509 {
     wgt_span sig;          /* signatureValue without its unused-bits octet */
     wgt_span ski;          /* subjectKeyIdentifier; empty if absent */
     wgt_span aki;          /* authorityKeyIdentifier keyIdentifier; empty if absent */
+    wgt_span eku;          /* extendedKeyUsage: the KeyPurposeIds, without their
+                              SEQUENCE header; empty if absent (WGT_X509_F_EKU says) */
 } wgt_x509;
 
 /*
@@ -63,11 +65,14 @@ wgt_status wgt_x509_parse(wgt_span *in, wgt_x509 *out);
 /*
  * Maps a signature AlgorithmIdentifier (whole encoding) to a scheme and
  * hash. For the key OIDs rsaEncryption and id-ecPublicKey, which name no
- * hash (CMS signers use them with a separate digestAlgorithm), *hash is
- * WGT_HASH_NONE. Fails with
- * WGT_E_UNSUPPORTED for other algorithms (MD2, RSA-PSS, DSA, ...).
+ * hash (CMS signers use them with a separate digestAlgorithm), out->hash
+ * is WGT_HASH_NONE. For id-RSASSA-PSS the parameters give the hash, MGF1's
+ * hash, and the salt length (RFC 4055; SHA-1, SHA-256, SHA-384, or
+ * SHA-512, and the trailer field 1). Fails with WGT_E_UNSUPPORTED for
+ * other algorithms and parameters (MD2, DSA, ...) and WGT_E_MALFORMED for
+ * bad RSA-PSS parameters.
  */
-wgt_status wgt_x509_sig_alg(wgt_span alg_id, wgt_sig_scheme *scheme, wgt_hash_alg *hash);
+wgt_status wgt_x509_sig_alg(wgt_span alg_id, wgt_sig_alg *out);
 
 /*
  * Checks that issuer's key signed cert: hashes cert->tbs with the hash of
@@ -78,6 +83,15 @@ wgt_status wgt_x509_sig_alg(wgt_span alg_id, wgt_sig_scheme *scheme, wgt_hash_al
 wgt_status wgt_x509_check_issued(const wgt_x509 *cert, const wgt_x509 *issuer,
                                  const wgt_hash_provider *hp,
                                  const wgt_pubkey_provider *kp, const wgt_alloc *a);
+
+/*
+ * True when cert may be used for purpose (KeyPurposeId OID contents octets):
+ * it has no extendedKeyUsage, or that lists purpose or
+ * anyExtendedKeyUsage. This is how Windows' chain engine judges each
+ * certificate in a chain, the root included, for the usage a caller asks
+ * for.
+ */
+bool wgt_x509_eku_allows(const wgt_x509 *cert, const uint8_t *purpose, size_t len);
 
 /*
  * Checks that t (seconds since 1970, UTC) is within the validity period,

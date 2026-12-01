@@ -1,9 +1,12 @@
 /* SPDX-License-Identifier: MIT OR GPL-2.0-only */
 /*
- * wgt_soft_rsa.c - portable RSASSA-PKCS1-v1_5 verification (RFC 8017 8.2.2).
+ * wgt_soft_rsa.c - portable RSASSA-PKCS1-v1_5 (RFC 8017 8.2.2) and
+ * RSASSA-PSS (RFC 8017 8.1.2) verification.
  *
- * The modular exponentiation uses Montgomery multiplication (wgt_soft_bn.h).
+ * The modular exponentiation uses Montgomery multiplication (wgt_soft_bn.h);
+ * PSS hashes with wgt_soft_hash_provider.
  */
+#include "wgt/wgt_soft_hash.h"
 #include "wgt_soft_bn.h"
 #include "wgt_soft_pk.h"
 
@@ -86,8 +89,94 @@ static bool emsa_pkcs1_is(const uint8_t *em, size_t k, wgt_hash_alg alg,
            digest_info_is(em + i, k - i, alg, digest, dlen, false);
 }
 
-wgt_status wgt_soft_rsa_verify(wgt_rsa_scratch *s, const wgt_pubkey *key, wgt_hash_alg hash,
-                               const uint8_t *digest, size_t dlen, wgt_span sig, bool bare)
+/* ---- PSS ---------------------------------------------------------------- */
+
+/* Hashes p1 then p2 then p3 into out (wgt_hash_size(alg) bytes). */
+static wgt_status hash_parts(wgt_rsa_scratch *s, wgt_hash_alg alg, const uint8_t *p1, size_t n1,
+                             const uint8_t *p2, size_t n2, const uint8_t *p3, size_t n3,
+                             uint8_t *out)
+{
+    const wgt_hash_provider *hp = wgt_soft_hash_provider();
+    wgt_status st;
+
+    if (hp->state_size > sizeof s->hash_state)
+        return WGT_E_UNSUPPORTED;
+    st = hp->init_fn(hp->ctx, s->hash_state, alg);
+    if (WGT_FAILED(st))
+        return st;
+    st = hp->update_fn(hp->ctx, s->hash_state, p1, n1);
+    if (WGT_SUCCEEDED(st))
+        st = hp->update_fn(hp->ctx, s->hash_state, p2, n2);
+    if (WGT_SUCCEEDED(st) && n3 != 0)
+        st = hp->update_fn(hp->ctx, s->hash_state, p3, n3);
+    if (WGT_FAILED(st)) {
+        hp->abort_fn(hp->ctx, s->hash_state);
+        return st;
+    }
+    return hp->final_fn(hp->ctx, s->hash_state, out, WGT_HASH_MAX_SIZE);
+}
+
+/*
+ * EMSA-PSS-VERIFY (RFC 8017 9.1.2) on em[0..em_len), which holds em_bits
+ * bits (the top 8 * em_len - em_bits, fewer than 8, must be zero). The
+ * mask is XORed into em.
+ */
+static wgt_status emsa_pss_check(wgt_rsa_scratch *s, uint8_t *em, size_t em_len,
+                                 uint32_t em_bits, const wgt_sig_alg *alg,
+                                 const uint8_t *digest, size_t dlen)
+{
+    static const uint8_t zeros[8] = { 0 };
+    uint8_t mask[WGT_HASH_MAX_SIZE], hh[WGT_HASH_MAX_SIZE], ctr[4];
+    size_t mlen = wgt_hash_size(alg->mgf_hash), db_len, i, j, ps;
+    uint32_t c, spare = (uint32_t)(8u * em_len) - em_bits;
+    uint8_t top;
+    const uint8_t *h;
+    wgt_status st;
+
+    if (mlen == 0 || spare >= 8u || alg->salt_len > em_len ||
+        em_len < dlen + alg->salt_len + 2u)
+        return WGT_E_BAD_SIGNATURE;
+    top = (uint8_t)(0xFF00u >> spare); /* the spare bits of em[0] */
+    if (em[em_len - 1] != 0xBC || (em[0] & top) != 0)
+        return WGT_E_BAD_SIGNATURE;
+    db_len = em_len - dlen - 1u;
+    h = em + db_len;
+
+    /* DB = maskedDB XOR MGF1(H, db_len) */
+    for (i = 0, c = 0; i < db_len; c++) {
+        ctr[0] = (uint8_t)(c >> 24);
+        ctr[1] = (uint8_t)(c >> 16);
+        ctr[2] = (uint8_t)(c >> 8);
+        ctr[3] = (uint8_t)c;
+        st = hash_parts(s, alg->mgf_hash, h, dlen, ctr, sizeof ctr, NULL, 0, mask);
+        if (WGT_FAILED(st))
+            return st;
+        for (j = 0; j < mlen && i < db_len; j++, i++)
+            em[i] ^= mask[j];
+    }
+    em[0] &= (uint8_t)~top;
+
+    /* DB = PS (zeros) || 0x01 || salt */
+    ps = db_len - alg->salt_len - 1u;
+    for (i = 0; i < ps; i++)
+        if (em[i] != 0)
+            return WGT_E_BAD_SIGNATURE;
+    if (em[ps] != 0x01)
+        return WGT_E_BAD_SIGNATURE;
+
+    /* H' = Hash(0x00 * 8 || mHash || salt) */
+    st = hash_parts(s, alg->hash, zeros, sizeof zeros, digest, dlen, em + ps + 1u,
+                    alg->salt_len, hh);
+    if (WGT_FAILED(st))
+        return st;
+    return wgt_memcmp(hh, h, dlen) == 0 ? WGT_OK : WGT_E_BAD_SIGNATURE;
+}
+
+/* ---- Verification ------------------------------------------------------- */
+
+wgt_status wgt_soft_rsa_verify(wgt_rsa_scratch *s, const wgt_pubkey *key,
+                               const wgt_sig_alg *alg, const uint8_t *digest, size_t dlen,
+                               wgt_span sig)
 {
     size_t k = key->n.len, limbs, i;
     uint64_t e = 0;
@@ -136,5 +225,18 @@ wgt_status wgt_soft_rsa_verify(wgt_rsa_scratch *s, const wgt_pubkey *key, wgt_ha
     wgt_bn_mont_mul(s->acc, s->acc, s->rr, s->n, n0, s->t, limbs); /* leave Montgomery form */
 
     wgt_bn_store_be(s->em, k, s->acc);
-    return emsa_pkcs1_is(s->em, k, hash, digest, dlen, bare) ? WGT_OK : WGT_E_BAD_SIGNATURE;
+    if (alg->scheme == WGT_SIG_RSA_PSS) {
+        /* emBits = modBits - 1. When that is a whole number of bytes, the
+           first byte of the k-byte output is not part of EM and must be 0. */
+        if (((bits - 1u) & 7u) == 0) {
+            if (s->em[0] != 0)
+                return WGT_E_BAD_SIGNATURE;
+            return emsa_pss_check(s, s->em + 1, k - 1u, bits - 1u, alg, digest, dlen);
+        }
+        return emsa_pss_check(s, s->em, k, bits - 1u, alg, digest, dlen);
+    }
+    return emsa_pkcs1_is(s->em, k, alg->hash, digest, dlen,
+                         alg->scheme == WGT_SIG_RSA_PKCS1_BARE)
+               ? WGT_OK
+               : WGT_E_BAD_SIGNATURE;
 }

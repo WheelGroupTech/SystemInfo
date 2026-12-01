@@ -38,7 +38,8 @@ typedef struct scan {
     uint64_t signer_ok, signer_bad, signer_unchecked, chain_ok, valid, expired;
     uint64_t ts_ok, ts_bad, ts_none, nested_checked, nested_ok, trusted, untrusted;
     uint64_t cat_listed, cat_listed_unsigned, cat_ok, unsigned_unlisted, image_errors;
-    uint64_t distrusted, d_disallowed, d_purpose, d_disabled, d_not_before, lifetime;
+    uint64_t distrusted, d_disallowed, d_purpose, d_disabled, d_not_before, d_usage, lifetime;
+    uint64_t pss;
     const wgt_trust_store *trust; /* NULL: trust is not checked */
     wgt_ac_params params;         /* for embedded signatures and catalogs alike */
     catalogs cats;
@@ -200,6 +201,7 @@ static void print_distrust(FILE *o, uint32_t d)
     static const struct { uint32_t bit; const char *name; } k[] = {
         { WGT_AC_D_DISALLOWED, "disallowed" }, { WGT_AC_D_PURPOSE, "purpose" },
         { WGT_AC_D_DISABLED, "disabled" },     { WGT_AC_D_NOT_BEFORE, "not_before" },
+        { WGT_AC_D_USAGE, "usage" },
     };
     size_t i;
     bool first = true;
@@ -222,6 +224,8 @@ static void print_signer(FILE *o, const wgt_ac_signer *r, const char *eku, const
         return; /* no signer certificate, so nothing more to say */
     if (r->flags & WGT_AC_S_BARE_DIGEST)
         print_bool(o, "bare_digest", true);
+    if (r->flags & WGT_AC_S_PSS)
+        print_bool(o, "pss", true);
     print_name(o, "signer", r->name, r->name_len);
     if (r->key == WGT_KEY_RSA || r->key == WGT_KEY_EC)
         fprintf(o, ",\"signer_key\":\"%s-%lu\"", wgt_key_type_name(r->key),
@@ -405,7 +409,11 @@ static void count_primary(scan *s, const wgt_ac_sig *g)
             s->d_disabled++;
         if (g->signer.distrust & WGT_AC_D_NOT_BEFORE)
             s->d_not_before++;
+        if (g->signer.distrust & WGT_AC_D_USAGE)
+            s->d_usage++;
     }
+    if (g->signer.flags & WGT_AC_S_PSS)
+        s->pss++;
     if (g->flags & WGT_AC_LIFETIME)
         s->lifetime++;
     if (g->signer.time_status == WGT_OK)
@@ -899,11 +907,14 @@ static int run(int argc, char **argv)
             fprintf(stderr,
                     "wgtscan: trust: %llu signers chain to a trusted root, %llu do not; "
                     "%llu distrusted (%llu disallowed, %llu purpose, %llu disabled, "
-                    "%llu not before)\n",
+                    "%llu not before, %llu usage)\n",
                     (unsigned long long)s.trusted, (unsigned long long)s.untrusted,
                     (unsigned long long)s.distrusted, (unsigned long long)s.d_disallowed,
                     (unsigned long long)s.d_purpose, (unsigned long long)s.d_disabled,
-                    (unsigned long long)s.d_not_before);
+                    (unsigned long long)s.d_not_before, (unsigned long long)s.d_usage);
+        if (s.pss != 0)
+            fprintf(stderr, "wgtscan: %llu signers with RSA-PSS signatures\n",
+                    (unsigned long long)s.pss);
         if (s.lifetime != 0)
             fprintf(stderr, "wgtscan: %llu signers with lifetime signing\n",
                     (unsigned long long)s.lifetime);

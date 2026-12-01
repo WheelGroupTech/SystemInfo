@@ -30,6 +30,8 @@ static const uint8_t oid_kp_code_signing[] = { /* 1.3.6.1.5.5.7.3.3 */
     0x2B, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x03 };
 static const uint8_t oid_kp_ctl_signing[] = { /* 1.3.6.1.4.1.311.10.3.1 */
     0x2B, 0x06, 0x01, 0x04, 0x01, 0x82, 0x37, 0x0A, 0x03, 0x01 };
+static const uint8_t oid_kp_root_list_signer[] = { /* 1.3.6.1.4.1.311.10.3.9 */
+    0x2B, 0x06, 0x01, 0x04, 0x01, 0x82, 0x37, 0x0A, 0x03, 0x09 };
 static const uint8_t oid_sha1[] = { 0x2B, 0x0E, 0x03, 0x02, 0x1A }; /* 1.3.14.3.2.26 */
 static const uint8_t oid_md5[] = { /* 1.2.840.113549.2.5 */
     0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x02, 0x05 };
@@ -213,7 +215,7 @@ wgt_status wgt_ctl_cert_id(wgt_span subject_alg, wgt_span cert, const wgt_hash_p
                            const wgt_alloc *a, uint8_t *out, size_t cap, size_t *len)
 {
     wgt_hash_alg alg = WGT_HASH_NONE;
-    wgt_sig_scheme scheme;
+    wgt_sig_alg sa;
     wgt_x509 c;
     wgt_span in = cert;
     uint32_t id = prop_id(subject_alg);
@@ -235,8 +237,11 @@ wgt_status wgt_ctl_cert_id(wgt_span subject_alg, wgt_span cert, const wgt_hash_p
         return WGT_E_MALFORMED;
     if (id == PROP_KEY_MD5_HASH)
         alg = WGT_HASH_MD5;
-    else if (id == PROP_SIGNATURE_HASH && WGT_FAILED(wgt_x509_sig_alg(c.sig_alg, &scheme, &alg)))
-        return WGT_E_UNSUPPORTED;
+    else if (id == PROP_SIGNATURE_HASH) {
+        if (WGT_FAILED(wgt_x509_sig_alg(c.sig_alg, &sa)))
+            return WGT_E_UNSUPPORTED;
+        alg = sa.hash;
+    }
     n = wgt_hash_size(alg);
     if (n == 0)
         return WGT_E_UNSUPPORTED;
@@ -301,10 +306,20 @@ wgt_status wgt_ctl_verify(wgt_span der, const wgt_alloc *a, const wgt_ac_params 
         out->status = WGT_E_INVALID_ARG;
         return out->status;
     }
-    /* Catalogs are signed for code signing, Microsoft's other lists for CTL signing. */
-    if (peek_kind(der) == WGT_CTL_CATALOG)
+    /*
+     * Catalogs are signed for code signing, Microsoft's root and disallowed
+     * lists by its root list signer, and other lists for CTL signing.
+     */
+    switch (peek_kind(der)) {
+    case WGT_CTL_CATALOG:
         return wgt_sig_check(a, p, der, oid_ctl, sizeof oid_ctl, oid_kp_code_signing,
                              sizeof oid_kp_code_signing, out);
-    return wgt_sig_check(a, p, der, oid_ctl, sizeof oid_ctl, oid_kp_ctl_signing,
-                         sizeof oid_kp_ctl_signing, out);
+    case WGT_CTL_ROOTS:
+    case WGT_CTL_DISALLOWED:
+        return wgt_sig_check(a, p, der, oid_ctl, sizeof oid_ctl, oid_kp_root_list_signer,
+                             sizeof oid_kp_root_list_signer, out);
+    default:
+        return wgt_sig_check(a, p, der, oid_ctl, sizeof oid_ctl, oid_kp_ctl_signing,
+                             sizeof oid_kp_ctl_signing, out);
+    }
 }

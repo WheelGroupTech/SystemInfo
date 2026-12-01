@@ -92,7 +92,7 @@ static void check_signer(const wgt_ac_signer *r)
     if ((r->distrust != 0) != (r->trust_status == WGT_E_DISTRUSTED))
         WGT_FUZZ_TRAP();
     if (r->distrust & ~(uint32_t)(WGT_AC_D_DISALLOWED | WGT_AC_D_PURPOSE | WGT_AC_D_DISABLED |
-                                  WGT_AC_D_NOT_BEFORE))
+                                  WGT_AC_D_NOT_BEFORE | WGT_AC_D_USAGE))
         WGT_FUZZ_TRAP();
     if ((r->flags & WGT_AC_S_TRUSTED) && !(r->flags & WGT_AC_S_CHAIN_OK))
         WGT_FUZZ_TRAP();

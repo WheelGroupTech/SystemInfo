@@ -60,23 +60,154 @@ static const struct {
     { WGT_SIG_ECDSA,     WGT_HASH_SHA512, 8, { 0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x04, 0x03, 0x04 } },
 };
 
-wgt_status wgt_x509_sig_alg(wgt_span alg_id, wgt_sig_scheme *scheme, wgt_hash_alg *hash)
+static const uint8_t oid_rsa_pss[] = { /* id-RSASSA-PSS, 1.2.840.113549.1.1.10 */
+    0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x01, 0x0A };
+static const uint8_t oid_mgf1[] = { /* id-mgf1, 1.2.840.113549.1.1.8 */
+    0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x01, 0x08 };
+
+/* Hash OIDs RSA-PSS may name: SHA-1 (1.3.14.3.2.26), SHA-2 (2.16.840.1.101.3.4.2.n). */
+static const struct {
+    wgt_hash_alg alg;
+    uint8_t len;
+    uint8_t oid[9];
+} k_pss_hashes[] = {
+    { WGT_HASH_SHA1,   5, { 0x2B, 0x0E, 0x03, 0x02, 0x1A } },
+    { WGT_HASH_SHA256, 9, { 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x01 } },
+    { WGT_HASH_SHA384, 9, { 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x02 } },
+    { WGT_HASH_SHA512, 9, { 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x03 } },
+};
+
+/* The one element inside an EXPLICIT [n]; *in must hold [n] next. */
+static wgt_status explicit_elem(wgt_span *in, uint8_t n, wgt_der_elem *out)
+{
+    wgt_der_elem tag;
+    wgt_span v;
+
+    CHECK(wgt_der_expect(in, WGT_DER_CTX_CONS(n), &tag));
+    v = tag.value;
+    CHECK(wgt_der_read(&v, out));
+    return v.len == 0 ? WGT_OK : WGT_E_MALFORMED;
+}
+
+/*
+ * HashAlgorithm ::= AlgorithmIdentifier, parameters NULL or absent
+ * (e is the SEQUENCE). WGT_E_UNSUPPORTED for a hash not listed above.
+ */
+static wgt_status pss_hash(const wgt_der_elem *e, wgt_hash_alg *out)
+{
+    wgt_der_elem oid, null;
+    wgt_span body;
+    size_t i;
+
+    if (e->tag != WGT_DER_SEQUENCE)
+        return WGT_E_MALFORMED;
+    body = e->value;
+    CHECK(wgt_der_expect(&body, WGT_DER_OID, &oid));
+    if (body.len != 0) {
+        CHECK(wgt_der_expect(&body, WGT_DER_NULL, &null));
+        if (null.value.len != 0 || body.len != 0)
+            return WGT_E_MALFORMED;
+    }
+    for (i = 0; i < WGT_ARRAY_COUNT(k_pss_hashes); i++) {
+        if (wgt_der_oid_is(&oid, k_pss_hashes[i].oid, k_pss_hashes[i].len)) {
+            *out = k_pss_hashes[i].alg;
+            return WGT_OK;
+        }
+    }
+    return WGT_E_UNSUPPORTED;
+}
+
+/* A small non-negative INTEGER (e is the element). */
+static wgt_status small_uint(const wgt_der_elem *e, uint32_t *out)
+{
+    size_t i;
+    uint32_t v = 0;
+
+    if (e->tag != WGT_DER_INTEGER || e->value.len == 0 || e->value.len > 3 ||
+        (e->value.p[0] & 0x80u) != 0)
+        return WGT_E_MALFORMED;
+    for (i = 0; i < e->value.len; i++)
+        v = (v << 8) | e->value.p[i];
+    *out = v;
+    return WGT_OK;
+}
+
+/*
+ * RSASSA-PSS-params ::= SEQUENCE {
+ *   hashAlgorithm    [0] HashAlgorithm    DEFAULT sha1,
+ *   maskGenAlgorithm [1] MaskGenAlgorithm DEFAULT mgf1SHA1,
+ *   saltLength       [2] INTEGER          DEFAULT 20,
+ *   trailerField     [3] TrailerField     DEFAULT trailerFieldBC (1) }
+ * Absent parameters mean all the defaults.
+ */
+static wgt_status pss_params(wgt_span params, wgt_sig_alg *out)
+{
+    wgt_der_elem seq, e, mgf, oid;
+    wgt_span body, m;
+    uint32_t trailer = 1;
+
+    out->scheme = WGT_SIG_RSA_PSS;
+    out->hash = out->mgf_hash = WGT_HASH_SHA1;
+    out->salt_len = 20;
+    if (params.len == 0)
+        return WGT_OK;
+    CHECK(wgt_der_expect(&params, WGT_DER_SEQUENCE, &seq));
+    if (params.len != 0)
+        return WGT_E_MALFORMED;
+    body = seq.value;
+    if (wgt_der_peek(body, WGT_DER_CTX_CONS(0))) {
+        CHECK(explicit_elem(&body, 0, &e));
+        CHECK(pss_hash(&e, &out->hash));
+    }
+    if (wgt_der_peek(body, WGT_DER_CTX_CONS(1))) {
+        CHECK(explicit_elem(&body, 1, &mgf));
+        if (mgf.tag != WGT_DER_SEQUENCE)
+            return WGT_E_MALFORMED;
+        m = mgf.value;
+        CHECK(wgt_der_expect(&m, WGT_DER_OID, &oid));
+        if (!wgt_der_oid_is(&oid, oid_mgf1, sizeof oid_mgf1))
+            return WGT_E_UNSUPPORTED;
+        CHECK(wgt_der_read(&m, &e));
+        if (m.len != 0)
+            return WGT_E_MALFORMED;
+        CHECK(pss_hash(&e, &out->mgf_hash));
+    }
+    if (wgt_der_peek(body, WGT_DER_CTX_CONS(2))) {
+        CHECK(explicit_elem(&body, 2, &e));
+        CHECK(small_uint(&e, &out->salt_len));
+    }
+    if (wgt_der_peek(body, WGT_DER_CTX_CONS(3))) {
+        CHECK(explicit_elem(&body, 3, &e));
+        CHECK(small_uint(&e, &trailer));
+    }
+    if (body.len != 0)
+        return WGT_E_MALFORMED;
+    return trailer == 1 ? WGT_OK : WGT_E_UNSUPPORTED;
+}
+
+wgt_status wgt_x509_sig_alg(wgt_span alg_id, wgt_sig_alg *out)
 {
     wgt_der_elem seq, oid;
     wgt_span body;
     size_t i;
 
-    if (scheme == NULL || hash == NULL)
+    if (out == NULL)
         return WGT_E_INVALID_ARG;
-    *scheme = WGT_SIG_NONE;
-    *hash = WGT_HASH_NONE;
+    wgt_memset(out, 0, sizeof *out);
     CHECK(wgt_der_expect(&alg_id, WGT_DER_SEQUENCE, &seq));
     body = seq.value;
     CHECK(wgt_der_expect(&body, WGT_DER_OID, &oid));
+    if (wgt_der_oid_is(&oid, oid_rsa_pss, sizeof oid_rsa_pss)) {
+        wgt_status st = pss_params(body, out);
+
+        if (WGT_FAILED(st))
+            wgt_memset(out, 0, sizeof *out);
+        return st;
+    }
     for (i = 0; i < WGT_ARRAY_COUNT(k_sig_algs); i++) {
         if (wgt_der_oid_is(&oid, k_sig_algs[i].oid, k_sig_algs[i].len)) {
-            *scheme = k_sig_algs[i].scheme;
-            *hash = k_sig_algs[i].hash;
+            out->scheme = k_sig_algs[i].scheme;
+            out->hash = k_sig_algs[i].hash;
             return WGT_OK;
         }
     }
@@ -141,6 +272,7 @@ static wgt_status ext_eku(wgt_span v, wgt_x509 *out)
         return WGT_E_MALFORMED;
     out->flags |= WGT_X509_F_EKU;
     body = seq.value;
+    out->eku = body;
     while (body.len != 0) {
         CHECK(wgt_der_expect(&body, WGT_DER_OID, &oid));
         if (OID_IS(&oid, oid_kp_code_signing))
@@ -317,18 +449,34 @@ wgt_status wgt_x509_check_issued(const wgt_x509 *cert, const wgt_x509 *issuer,
                                  const wgt_pubkey_provider *kp, const wgt_alloc *a)
 {
     uint8_t digest[WGT_HASH_MAX_SIZE];
-    wgt_sig_scheme scheme;
-    wgt_hash_alg hash;
+    wgt_sig_alg alg;
     wgt_pubkey key;
 
     if (cert == NULL || issuer == NULL || hp == NULL || kp == NULL || a == NULL)
         return WGT_E_INVALID_ARG;
-    CHECK(wgt_x509_sig_alg(cert->sig_alg, &scheme, &hash));
-    if (hash == WGT_HASH_NONE)
+    CHECK(wgt_x509_sig_alg(cert->sig_alg, &alg));
+    if (alg.hash == WGT_HASH_NONE)
         return WGT_E_UNSUPPORTED; /* a certificate signature must name its hash */
     CHECK(wgt_pubkey_parse(issuer->spki, &key));
-    CHECK(wgt_hash_span(hp, a, hash, cert->tbs, digest, sizeof digest));
-    return wgt_pubkey_verify(kp, a, &key, scheme, hash, digest, wgt_hash_size(hash), cert->sig);
+    CHECK(wgt_hash_span(hp, a, alg.hash, cert->tbs, digest, sizeof digest));
+    return wgt_pubkey_verify(kp, a, &key, &alg, digest, wgt_hash_size(alg.hash), cert->sig);
+}
+
+bool wgt_x509_eku_allows(const wgt_x509 *cert, const uint8_t *purpose, size_t len)
+{
+    wgt_der_elem oid;
+    wgt_span l;
+
+    if (cert == NULL || (cert->flags & WGT_X509_F_EKU) == 0 ||
+        (cert->flags & WGT_X509_F_EKU_ANY) != 0)
+        return true;
+    if (purpose == NULL)
+        return false;
+    l = cert->eku;
+    while (WGT_SUCCEEDED(wgt_der_expect(&l, WGT_DER_OID, &oid)))
+        if (wgt_der_oid_is(&oid, purpose, len))
+            return true;
+    return false;
 }
 
 wgt_status wgt_x509_valid_at(const wgt_x509 *cert, int64_t t)

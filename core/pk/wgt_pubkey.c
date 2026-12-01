@@ -8,6 +8,8 @@
 
 static const uint8_t oid_rsa[] = { /* 1.2.840.113549.1.1.1 */
     0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x01, 0x01 };
+static const uint8_t oid_rsa_pss[] = { /* 1.2.840.113549.1.1.10 */
+    0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x01, 0x0A };
 static const uint8_t oid_ec[] = { /* 1.2.840.10045.2.1 */
     0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x02, 0x01 };
 
@@ -123,13 +125,23 @@ wgt_status wgt_pubkey_parse(wgt_span spki, wgt_pubkey *out)
     algs = alg.value;
     CHECK(wgt_der_expect(&algs, WGT_DER_OID, &oid));
 
-    if (wgt_der_oid_is(&oid, oid_rsa, sizeof oid_rsa)) {
+    if (wgt_der_oid_is(&oid, oid_rsa_pss, sizeof oid_rsa_pss)) {
+        /* parameters: absent, or RSASSA-PSS-params restricting its use */
+        if (algs.len != 0) {
+            CHECK(wgt_der_expect(&algs, WGT_DER_SEQUENCE, &e));
+            if (algs.len != 0)
+                return WGT_E_MALFORMED;
+        }
+        out->pss_only = true;
+    } else if (wgt_der_oid_is(&oid, oid_rsa, sizeof oid_rsa)) {
         /* parameters: NULL, though some encoders leave it out */
         if (algs.len != 0) {
             CHECK(wgt_der_expect(&algs, WGT_DER_NULL, &e));
             if (e.value.len != 0 || algs.len != 0)
                 return WGT_E_MALFORMED;
         }
+    }
+    if (out->pss_only || wgt_der_oid_is(&oid, oid_rsa, sizeof oid_rsa)) {
         CHECK(wgt_der_expect(&key, WGT_DER_SEQUENCE, &rsa));
         if (key.len != 0)
             return WGT_E_MALFORMED;
@@ -166,22 +178,25 @@ wgt_status wgt_pubkey_parse(wgt_span spki, wgt_pubkey *out)
 }
 
 wgt_status wgt_pubkey_verify(const wgt_pubkey_provider *kp, const wgt_alloc *a,
-                             const wgt_pubkey *key, wgt_sig_scheme scheme,
-                             wgt_hash_alg hash, const uint8_t *digest,
-                             size_t digest_len, wgt_span sig)
+                             const wgt_pubkey *key, const wgt_sig_alg *alg,
+                             const uint8_t *digest, size_t digest_len, wgt_span sig)
 {
     void *scratch = NULL;
     wgt_status st;
 
-    if (kp == NULL || a == NULL || key == NULL || digest == NULL ||
-        digest_len != wgt_hash_size(hash) || digest_len == 0)
+    if (kp == NULL || a == NULL || key == NULL || alg == NULL || digest == NULL ||
+        digest_len != wgt_hash_size(alg->hash) || digest_len == 0)
         return WGT_E_INVALID_ARG;
+    if (alg->scheme == WGT_SIG_RSA_PSS && wgt_hash_size(alg->mgf_hash) == 0)
+        return WGT_E_INVALID_ARG;
+    if (key->pss_only && alg->scheme != WGT_SIG_RSA_PSS)
+        return WGT_E_BAD_SIGNATURE; /* the key may only make PSS signatures */
     if (kp->scratch_size != 0) {
         scratch = wgt_alloc_bytes(a, kp->scratch_size);
         if (scratch == NULL)
             return WGT_E_NO_MEMORY;
     }
-    st = kp->verify_fn(kp->ctx, scratch, key, scheme, hash, digest, digest_len, sig);
+    st = kp->verify_fn(kp->ctx, scratch, key, alg, digest, digest_len, sig);
     if (scratch != NULL)
         wgt_free_bytes(a, scratch, kp->scratch_size);
     return st;

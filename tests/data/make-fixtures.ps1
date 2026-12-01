@@ -135,10 +135,12 @@ foreach ($v in $vectors) {
     $rsa = [RSA]::Create($bits)
     $p = $rsa.ExportParameters($false)
     $sig = $rsa.SignData($msg, $h[0], [RSASignaturePadding]::Pkcs1)
+    $pss = $rsa.SignData($msg, $h[0], [RSASignaturePadding]::Pss)
     Emit-Bytes "k_rsa${bits}_n" $p.Modulus
     Emit-Bytes "k_rsa${bits}_e" $p.Exponent
     Emit-Bytes "k_rsa${bits}_sig" $sig
-    $rows += "    { $bits, $($h[1]), k_rsa${bits}_n, sizeof k_rsa${bits}_n, k_rsa${bits}_e, sizeof k_rsa${bits}_e, k_rsa${bits}_sig, sizeof k_rsa${bits}_sig },"
+    Emit-Bytes "k_rsa${bits}_pss" $pss
+    $rows += "    { $bits, $($h[1]), k_rsa${bits}_n, sizeof k_rsa${bits}_n, k_rsa${bits}_e, sizeof k_rsa${bits}_e, k_rsa${bits}_sig, sizeof k_rsa${bits}_sig, k_rsa${bits}_pss, sizeof k_rsa${bits}_pss },"
     if ($bits -eq 2048) {
         $sha1 = [SHA1]::HashData($msg)
         $bare = New-BareSignature $rsa $sha1
@@ -151,7 +153,8 @@ foreach ($v in $vectors) {
     $rsa.Dispose()
 }
 Emit ''
-Emit '/* Each signature is RSASSA-PKCS1-v1_5 over the message "abc". */'
+Emit '/* Each sig is RSASSA-PKCS1-v1_5 over the message "abc", each pss is'
+Emit '   RSASSA-PSS made by CNG: MGF1 with the same hash, a salt of its length. */'
 Emit 'typedef struct fx_rsa {'
 Emit '    unsigned bits;'
 Emit '    wgt_hash_alg hash;'
@@ -161,6 +164,8 @@ Emit '    const uint8_t *e;'
 Emit '    size_t e_len;'
 Emit '    const uint8_t *sig;'
 Emit '    size_t sig_len;'
+Emit '    const uint8_t *pss;'
+Emit '    size_t pss_len;'
 Emit '} fx_rsa;'
 Emit ''
 Emit 'static const fx_rsa k_rsa_vectors[] = {'
@@ -212,7 +217,7 @@ $now = [DateTimeOffset]::UtcNow.Date
 $serial = 0
 function New-Cert($subject, $key, $issuerCert, $issuerKey, $hash, [switch] $Ca, [switch] $CodeSigning,
                   [switch] $TimeStamping, [string[]] $Ekus = @(), $NotBefore = $now.AddDays(-1),
-                  $NotAfter = $null) {
+                  $NotAfter = $null, [switch] $Pss) {
     if ($key -is [RSA]) {
         $req = [CertificateRequest]::new($subject, $key, $hash, [RSASignaturePadding]::Pkcs1)
     } else {
@@ -226,9 +231,10 @@ function New-Cert($subject, $key, $issuerCert, $issuerKey, $hash, [switch] $Ca, 
         $req.CertificateExtensions.Add([X509BasicConstraintsExtension]::new($false, $false, 0, $true))
         $req.CertificateExtensions.Add([X509KeyUsageExtension]::new([X509KeyUsageFlags]::DigitalSignature, $true))
     }
-    if ($CodeSigning -or $TimeStamping) {
+    if ($CodeSigning -or $TimeStamping -or $Ekus.Count -gt 0) {
         $eku = [OidCollection]::new()
-        [void]$eku.Add([Oid]::new($(if ($CodeSigning) { '1.3.6.1.5.5.7.3.3' } else { '1.3.6.1.5.5.7.3.8' })))
+        if ($CodeSigning) { [void]$eku.Add([Oid]::new('1.3.6.1.5.5.7.3.3')) }
+        if ($TimeStamping) { [void]$eku.Add([Oid]::new('1.3.6.1.5.5.7.3.8')) }
         foreach ($o in $Ekus) { [void]$eku.Add([Oid]::new($o)) }
         $req.CertificateExtensions.Add([X509EnhancedKeyUsageExtension]::new($eku, [bool]$TimeStamping))
     }
@@ -239,7 +245,8 @@ function New-Cert($subject, $key, $issuerCert, $issuerKey, $hash, [switch] $Ca, 
         $script:serial++
         $sn = [byte[]](0x10, 0x00, $script:serial)
         if ($issuerKey -is [RSA]) {
-            $gen = [X509SignatureGenerator]::CreateForRSA($issuerKey, [RSASignaturePadding]::Pkcs1)
+            $pad = if ($Pss) { [RSASignaturePadding]::Pss } else { [RSASignaturePadding]::Pkcs1 }
+            $gen = [X509SignatureGenerator]::CreateForRSA($issuerKey, $pad)
         } else {
             $gen = [X509SignatureGenerator]::CreateForECDsa($issuerKey)
         }
@@ -348,7 +355,7 @@ $oidSha1 = '1.3.14.3.2.26'
 $oidSha256 = '2.16.840.1.101.3.4.2.1'
 
 # An RFC 3161 token over sigValue, as a time-stamping authority would return it.
-function New-Rfc3161Token([byte[]] $sigValue, $tsa, [DateTimeOffset] $time) {
+function New-Rfc3161Token([byte[]] $sigValue, $tsa, [DateTimeOffset] $time, [X509Certificate2[]] $extra = @()) {
     $imprint = [SHA256]::HashData($sigValue)
     $info = [Rfc3161TimestampTokenInfo]::new([Oid]::new('1.3.6.1.4.1.311.97'), [Oid]::new($oidSha256),
         $imprint, [byte[]](0x01, 0x02, 0x03), $time, $null, $false, $null, $null, $null)
@@ -357,6 +364,7 @@ function New-Rfc3161Token([byte[]] $sigValue, $tsa, [DateTimeOffset] $time) {
     $signer = [CmsSigner]::new($tsa)
     $signer.DigestAlgorithm = [Oid]::new($oidSha256)
     $signer.IncludeOption = [X509IncludeOption]::EndCertOnly
+    foreach ($c in $extra) { [void]$signer.Certificates.Add([X509Certificate2]::new($c.RawData)) }
     $cms.ComputeSignature($signer)
     return , $cms.Encode()
 }
@@ -529,13 +537,15 @@ function New-CtlInfo([string] $usage, [string] $subjectAlg, $entries) {
     return , $w.Encode()
 }
 
-# A PKCS#7 v1.5 SignedData over ctl as Windows makes them: the content is
-# the CTL SEQUENCE itself, and messageDigest covers its contents octets.
-# .NET's SignedCms would wrap it in an OCTET STRING instead.
-function New-SignedCtl([byte[]] $ctl, $signer, $signerKey, [X509Certificate2[]] $certs) {
+# A PKCS#7 v1.5 SignedData over content as Windows makes CTLs and
+# Authenticode signatures: the content is a SEQUENCE itself, and
+# messageDigest covers its contents octets. .NET's SignedCms would wrap it
+# in an OCTET STRING instead. With -Pss the signer signs with RSASSA-PSS
+# (SHA-256, MGF1 with SHA-256, a 32-byte salt).
+function New-SignedData([byte[]] $ctl, [string] $oidCtl, $signer, $signerKey, [X509Certificate2[]] $certs,
+                        [switch] $Pss) {
     $hdr = if ($ctl[1] -lt 0x80) { 2 } else { 2 + ($ctl[1] -band 0x7F) }
     $digest = [SHA256]::HashData([byte[]]$ctl[$hdr..($ctl.Length - 1)])
-    $oidCtl = '1.3.6.1.4.1.311.10.1'
 
     $a = New-Asn
     [void]$a.PushSetOf()
@@ -545,7 +555,8 @@ function New-SignedCtl([byte[]] $ctl, $signer, $signerKey, [X509Certificate2[]] 
     [void]$a.PushSetOf(); $a.WriteOctetString($digest); $a.PopSetOf(); $a.PopSequence()
     $a.PopSetOf()
     $attrs = $a.Encode()
-    $sig = $signerKey.SignData($attrs, [HashAlgorithmName]::SHA256, [RSASignaturePadding]::Pkcs1)
+    $pad = if ($Pss) { [RSASignaturePadding]::Pss } else { [RSASignaturePadding]::Pkcs1 }
+    $sig = $signerKey.SignData($attrs, [HashAlgorithmName]::SHA256, $pad)
     $attrs[0] = 0xA0 # [0] IMPLICIT in the SignerInfo; the signature covers the SET
 
     $w = New-Asn
@@ -575,7 +586,25 @@ function New-SignedCtl([byte[]] $ctl, $signer, $signerKey, [X509Certificate2[]] 
     $w.PopSequence()
     [void]$w.PushSequence(); $w.WriteObjectIdentifier($oidSha256); $w.WriteNull(); $w.PopSequence()
     $w.WriteEncodedValue($attrs)
-    [void]$w.PushSequence(); $w.WriteObjectIdentifier('1.2.840.113549.1.1.1'); $w.WriteNull(); $w.PopSequence()
+    [void]$w.PushSequence()
+    if ($Pss) {
+        $ctx = { param($n) [System.Formats.Asn1.Asn1Tag]::new([System.Formats.Asn1.TagClass]::ContextSpecific, $n, $true) }
+        $w.WriteObjectIdentifier('1.2.840.113549.1.1.10')
+        [void]$w.PushSequence()
+        [void]$w.PushSequence((& $ctx 0))
+        [void]$w.PushSequence(); $w.WriteObjectIdentifier($oidSha256); $w.WriteNull(); $w.PopSequence()
+        $w.PopSequence((& $ctx 0))
+        [void]$w.PushSequence((& $ctx 1))
+        [void]$w.PushSequence(); $w.WriteObjectIdentifier('1.2.840.113549.1.1.8')
+        [void]$w.PushSequence(); $w.WriteObjectIdentifier($oidSha256); $w.WriteNull(); $w.PopSequence()
+        $w.PopSequence()
+        $w.PopSequence((& $ctx 1))
+        [void]$w.PushSequence((& $ctx 2)); $w.WriteInteger(32); $w.PopSequence((& $ctx 2))
+        $w.PopSequence()
+    } else {
+        $w.WriteObjectIdentifier('1.2.840.113549.1.1.1'); $w.WriteNull()
+    }
+    $w.PopSequence()
     $w.WriteOctetString($sig)
     $w.PopSequence()
     $w.PopSetOf()
@@ -591,6 +620,57 @@ function New-SignedCtl([byte[]] $ctl, $signer, $signerKey, [X509Certificate2[]] 
     return , $der
 }
 
+function New-SignedCtl([byte[]] $ctl, $signer, $signerKey, [X509Certificate2[]] $certs) {
+    return , (New-SignedData $ctl '1.3.6.1.4.1.311.10.1' $signer $signerKey $certs)
+}
+
+# Windows' verdict on a signed image whose root it does not trust: the
+# chain must be the only complaint (CERT_E_CHAINING or CERT_E_UNTRUSTEDROOT).
+function Assert-OnlyChainFails([string] $name, [byte[]] $img) {
+    $file = Join-Path $work "$name.exe"
+    [IO.File]::WriteAllBytes($file, $img)
+    $log = (& $SignTool verify /pa $file 2>&1) -join "`n"
+    if ($log -notmatch 'WinVerifyTrust returned error: 0x800B010[9A]') {
+        throw "Windows does not accept the signature of ${name}:`n$log"
+    }
+}
+
+# ---- RSA-PSS and extended key usage ----------------------------------------
+
+# An image signed with RSASSA-PSS by a leaf whose certificate the
+# intermediate signed with RSASSA-PSS, over rsa_chain's SpcIndirectData.
+$pssKey = [RSA]::Create(2048)
+$pssLeaf = New-Cert 'CN=SystemInfo Test PSS Signer, O=SystemInfo Tests' $pssKey $inter $interKey ([HashAlgorithmName]::SHA256) -CodeSigning -Pss
+$dd, $off, $blob = Get-SignatureBlob $rsaImage
+$cms = [SignedCms]::new()
+$cms.Decode($blob)
+$spc = $cms.ContentInfo.Content
+if ($spc[0] -ne 0x30) { throw 'SpcIndirectDataContent is not a SEQUENCE' }
+$pssImage = Set-SignatureBlob $rsaImage (New-SignedData $spc '1.3.6.1.4.1.311.2.1.4' $pssLeaf $pssKey @($pssLeaf, $inter) -Pss)
+Assert-OnlyChainFails 'pss' $pssImage
+
+# A leaf under an intermediate whose extended key usage is server
+# authentication only, so not code signing.
+$srvKey = [RSA]::Create(2048)
+$srvInter = New-Cert 'CN=SystemInfo Test Server CA, O=SystemInfo Tests' $srvKey $root $rootKey ([HashAlgorithmName]::SHA256) -Ca -Ekus '1.3.6.1.5.5.7.3.1'
+$srvLeafKey = [RSA]::Create(2048)
+$srvLeaf = New-Cert 'CN=SystemInfo Test Server CA Signer, O=SystemInfo Tests' $srvLeafKey $srvInter $srvKey ([HashAlgorithmName]::SHA256) -CodeSigning
+$srvLeaf = [RSACertificateExtensions]::CopyWithPrivateKey($srvLeaf, $srvLeafKey)
+$ekuImage = Sign-Image 'eku_inter' $srvLeaf @($srvInter, $root)
+
+# rsa_chain with an RFC 3161 token from an authority whose intermediate's
+# extended key usage is code signing only, so not time stamping.
+$tsInterKey = [RSA]::Create(2048)
+$tsInter = New-Cert 'CN=SystemInfo Test Code Signing TSA CA, O=SystemInfo Tests' $tsInterKey $root $rootKey ([HashAlgorithmName]::SHA256) -Ca -Ekus '1.3.6.1.5.5.7.3.3'
+$tsa2Key = [RSA]::Create(2048)
+$tsa2 = New-Cert 'CN=SystemInfo Test TSA 2, O=SystemInfo Tests' $tsa2Key $tsInter $tsInterKey ([HashAlgorithmName]::SHA256) -TimeStamping
+$tsa2 = [RSACertificateExtensions]::CopyWithPrivateKey($tsa2, $tsa2Key)
+$cms = [SignedCms]::new()
+$cms.Decode($blob)
+$token = New-Rfc3161Token $cms.SignerInfos[0].GetSignature() $tsa2 $tsTime @($tsInter)
+$cms.SignerInfos[0].AddUnsignedAttribute([AsnEncodedData]::new('1.3.6.1.4.1.311.3.3.1', $token))
+$tsUsageImage = Set-SignatureBlob $rsaImage $cms.Encode()
+
 $prop = '1.3.6.1.4.1.311.10.11.'
 $ctlNotBefore = $tsTime.AddDays(1)
 $ctlDisabled = $tsTime.AddDays(-2)
@@ -605,11 +685,14 @@ $rootsCtl = New-CtlInfo '1.3.6.1.4.1.311.10.3.9' $oidSha1 @(
         @{ Oid = "${prop}104"; Value = (New-FileTime $ctlDisabled) },
         @{ Oid = "${prop}122"; Value = (New-OidList @('1.3.6.1.5.5.7.3.8')) }) },
     @{ Id = [byte[]](1..20); Attrs = @() })
-$ctlRoots = New-SignedCtl $rootsCtl $leaf $leafKey @($leaf, $inter)
+# Microsoft signs its lists with a root list signer (1.3.6.1.4.1.311.10.3.9).
+$listKey = [RSA]::Create(2048)
+$listSigner = New-Cert 'CN=SystemInfo Test List Signer, O=SystemInfo Tests' $listKey $inter $interKey ([HashAlgorithmName]::SHA256) -Ekus '1.3.6.1.4.1.311.10.3.9'
+$ctlRoots = New-SignedCtl $rootsCtl $listSigner $listKey @($listSigner, $inter)
 $disallowedCtl = New-CtlInfo '1.3.6.1.4.1.311.10.3.30' "${prop}15" @(
     @{ Id = [byte[]](0xA0..0xAF); Attrs = @() },
     @{ Id = $interSigHash; Attrs = @() })
-$ctlDisallowed = New-SignedCtl $disallowedCtl $leaf $leafKey @($leaf, $inter)
+$ctlDisallowed = New-SignedCtl $disallowedCtl $listSigner $listKey @($listSigner, $inter)
 
 # ---- Catalogs --------------------------------------------------------------
 
@@ -686,6 +769,17 @@ Emit-Bytes 'k_pe_cross' $crossImage
 Emit '/* rsa_chain plus a valid cross-certificate from "SystemInfo Old Root". */'
 Emit-Bytes 'k_pe_cross_valid' $cross2Image
 Emit ''
+Emit '/* rsa_chain''s content signed with RSASSA-PSS (SHA-256, MGF1 SHA-256, salt 32)'
+Emit '   by "SystemInfo Test PSS Signer", whose certificate the intermediate signed'
+Emit '   with RSASSA-PSS too. */'
+Emit-Bytes 'k_pe_pss' $pssImage
+Emit '/* Signed by a leaf under "SystemInfo Test Server CA", an intermediate whose'
+Emit '   extended key usage is server authentication only. */'
+Emit-Bytes 'k_pe_eku_inter' $ekuImage
+Emit '/* rsa_chain with an RFC 3161 token at FX_TS_TIME from "SystemInfo Test TSA 2",'
+Emit '   under an intermediate whose extended key usage is code signing only. */'
+Emit-Bytes 'k_pe_ts_usage' $tsUsageImage
+Emit ''
 Emit '/* The certificates, as signtool embedded them. */'
 Emit-Bytes 'k_cert_root' $root.RawData
 Emit-Bytes 'k_cert_inter' $inter.RawData
@@ -704,7 +798,7 @@ Emit-Bytes 'k_cat_text' $textFile
 Emit-Bytes 'k_cat_v2' $catV2
 Emit-Bytes 'k_cat_v1' $catV1
 Emit ''
-Emit '/* A root list in the format of authroot.stl, signed by rsa_chain''s signer:'
+Emit '/* A root list in the format of authroot.stl, signed by a root list signer under k_cert_inter:'
 Emit '   k_cert_root (by SHA-1) for server authentication and code signing, not'
 Emit '   trusted for code signing in certificates issued from FX_CTL_NOT_BEFORE,'
 Emit '   with a zero disable time; k_cert_old_root disabled for time stamping'
@@ -740,6 +834,10 @@ $seeds = @{
     'authenticode/lifetime.bin'  = $lifeImage
     'ctl/roots.stl'              = $ctlRoots
     'ctl/disallowed.stl'         = $ctlDisallowed
+    'authenticode/pss.bin'       = $pssImage
+    'authenticode/eku_inter.bin' = $ekuImage
+    'authenticode/ts_usage.bin'  = $tsUsageImage
+    'x509/pss_leaf.der'          = $pssLeaf.RawData
 }
 foreach ($s in $seeds.GetEnumerator()) {
     $path = Join-Path $corpus $s.Key

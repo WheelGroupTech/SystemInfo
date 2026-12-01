@@ -4,10 +4,11 @@ Tools for analyzing entire systems running Windows, Linux, macOS, the BSDs,
 and Solaris. The first tool, `wgtscan`, finds every executable file on a
 system and identifies its format. Signature verification is under way:
 `wgtscan -s` checks the Authenticode signatures of PE files, embedded or in
-a Windows catalog: the image hash, the signer's RSA or ECDSA signature, the
-certificate chain up to a trusted root, the restrictions Microsoft's root
-program places on that root, distrusted certificates, the timestamp,
-validity periods, and nested signatures (see [Signatures](#signatures)).
+a Windows catalog: the image hash, the signer's RSA (PKCS#1 v1.5 or PSS) or
+ECDSA signature, the certificate chain up to a trusted root, the
+restrictions Microsoft's root program places on that root, the extended key
+usage of each certificate, distrusted certificates, the timestamp, validity
+periods, and nested signatures (see [Signatures](#signatures)).
 Mach-O code signatures and ELF signature schemes come next.
 
 All analysis code is portable C11 in one common core that compiles unchanged
@@ -36,7 +37,7 @@ include/wgt/              Core public headers
   wgt_ctl.h               Certificate trust lists (catalogs, authroot.stl, disallowedcert.stl)
 core/                     Portable, OS-free, kernel-safe C (list in core/sources.cmake)
 crypto/                   Hash and signature providers (list in crypto/sources.cmake)
-  soft/                   Portable MD5, SHA-1, SHA-2, RSA and ECDSA verification, same rules as core/
+  soft/                   Portable MD5, SHA-1, SHA-2, RSA (PKCS#1 v1.5, PSS) and ECDSA verification, same rules as core/
 pal/                      Platform abstraction layers
   include/wgt/wgt_pal.h   User-space PAL API
   win-user/               Win32
@@ -196,9 +197,11 @@ in `nested_sigs`, with the same fields:
   with the public key of the certificate that the SignerInfo names
   (`signer`, `signer_key`). When it cannot be checked, `signer_ok_error`
   says why: `not_found` (no such certificate in the signature) or
-  `unsupported` (for now RSA-PSS, and EC keys given as compressed points).
-  ECDSA works on P-256, P-384, and P-521. `code_signing` tells whether
-  that certificate's extended key usage includes code signing.
+  `unsupported` (for now EC keys given as compressed points). RSA
+  signatures may be PKCS#1 v1.5 or RSA-PSS (`"pss":true`), in the
+  signature and in the certificates, and ECDSA works on P-256, P-384, and
+  P-521. `code_signing` tells whether that certificate's extended key
+  usage includes code signing.
 - `chain_ok`: starting at the signer certificate, each certificate is
   signed by the next one (matched by name and key identifier), until a
   trusted certificate, a self-signed one (`"root_included":true`), or one
@@ -210,13 +213,15 @@ in `nested_sigs`, with the same fields:
   ends: the trusted certificate, the self-signed one, or the issuer of the
   last certificate.
 - `trusted`: the chain ends at a trusted certificate, whose restrictions
-  allow this signature, and nothing in it is distrusted (left out when
-  nothing is trusted, as with `-T` and no `-t`). Any certificate may be
-  trusted, not only a root; its name, key, and restrictions are used, not
-  its extensions. When `trusted` is false for a chain that reaches a
-  trusted certificate, `distrust` says why: `purpose` (the root is not
-  trusted for code signing), `disabled` or `not_before` (see
-  [Root program restrictions](#root-program-restrictions)), or
+  allow this signature, every certificate in it may be used for code
+  signing, and nothing in it is distrusted (left out when nothing is
+  trusted, as with `-T` and no `-t`). Any certificate may be trusted, not
+  only a root. When `trusted` is false for a chain that reaches a trusted
+  certificate, `distrust` says why: `purpose` (the root is not trusted for
+  code signing), `disabled` or `not_before` (see
+  [Root program restrictions](#root-program-restrictions)), `usage` (a
+  certificate's extended key usage, the root's included, leaves out code
+  signing; see [Extended key usage](#extended-key-usage)), or
   `disallowed` (a certificate in the chain is distrusted).
 - `valid`: every certificate in the chain was within its validity period
   at `valid_at`: the time of the timestamp when it verifies, else the time
@@ -240,8 +245,9 @@ in `nested_sigs`, with the same fields:
   signature (it records the hash of the signature value); `content_ok`:
   the authority's `messageDigest` matches what it signed. The authority's
   own `signer_ok`, `chain_ok`, `trusted`, and `valid` (at `time`) follow,
-  with `time_stamping` for its extended key usage. `verified` means all of
-  those hold (`trusted` only when something is trusted).
+  with `time_stamping` for its extended key usage. Its chain is judged for
+  time stamping where a signer's is judged for code signing. `verified`
+  means all of those hold (`trusted` only when something is trusted).
   `"bare_digest":true` means the authority's RSA signature holds the bare
   digest, without the DigestInfo that PKCS#1 requires.
   Old VeriSign and Symantec authorities signed PKCS#9 countersignatures
@@ -264,14 +270,14 @@ in `nested_sigs`, with the same fields:
 - Old files signed with MD5 are checked like any other (`"digest_alg":"md5"`),
   but MD5 collisions are practical, so a match there is weak evidence.
 
-**What this does not check yet:** revocation (CRLs and OCSP), RSA-PSS
-signers, and the purposes in the extended key usage of intermediate
-certificates. Windows downloads intermediates missing from the signature
-and its CA store from the address in the certificate, and roots from its
-root program when it first needs them, so a chain Windows would complete
-or trust may end early here. When a root's restrictions rule out the path
-found, the other paths through the carried certificates are tried, but
-Windows may find more.
+**What this does not check yet:** revocation (CRLs and OCSP). Windows
+downloads intermediates missing from the signature and its CA store from
+the address in the certificate, and roots from its root program when it
+first needs them, so a chain Windows would complete or trust may end early
+here. When the path found ends at a root that is expired, distrusted, or
+restricted against the signature, one other path through the carried
+certificates is tried (preferring roots that are none of those), but
+Windows searches more widely.
 
 ### Root program restrictions
 
@@ -284,17 +290,22 @@ the rules here were worked out against Windows 11, by finding signatures on
 one machine whose roots carry each kind of restriction:
 
 - **Purposes.** A root restricted to purposes that leave out code signing
-  is not trusted for a signer. A timestamp's chain is not judged for any
-  purpose: 235 files on that machine are timestamped by authorities that
-  chain to Certum Trusted Network CA 2, which is not enabled for time
-  stamping, and Windows accepts all of them although every one of their
-  signing certificates has expired, so the timestamp is what keeps them
-  valid.
+  is not trusted for a signer, and one that leaves out time stamping is not
+  trusted for a timestamp's authority. Windows then looks for another
+  path: 235 files on that machine are timestamped by authorities under
+  Certum Trusted Network CA 2, which is not enabled for time stamping, and
+  each signature carries a cross-certificate for that CA from the older
+  Certum Trusted Network CA, which is. The chains that `WinVerifyTrust`
+  builds for them go through the cross-certificate, and so do these.
+  In the files checked, Windows takes the cross-certificate for the signers
+  too, though Certum Trusted Network CA 2 is enabled for code signing; this
+  stops at the first root that allows the signature, so it names the newer
+  root as the signer's. The trust is the same either way.
 - **Disable date.** Signatures made at or after it (the timestamp's time,
   or the time of the scan without one) are not trusted; signatures
   timestamped before it still are. With a purpose list, only those
-  purposes are disabled. A timestamp's chain is affected only by a disable
-  for every purpose.
+  purposes are disabled, so a disable for code signing leaves a root's
+  timestamps alone.
 - **Not-before date.** Certificates issued at or after it are not trusted,
   for the purposes listed or for all. The end certificate is the one
   judged: VeriSign Class 3 Public Primary Certification Authority - G5
@@ -307,6 +318,30 @@ one machine whose roots carry each kind of restriction:
   2021), so Windows still trusts the 34,000 signatures on that machine that
   chain to them, and so does this.
 
+### Extended key usage
+
+Windows asks its chain engine for code signing when it builds a signer's
+chain and for time stamping when it builds a timestamp authority's. The
+engine then requires every certificate in the chain, the root included,
+to allow that purpose: one with no extended key usage, or with
+`anyExtendedKeyUsage`, allows every purpose. This was worked out by
+signing test files under intermediates and roots limited to other
+purposes, and reading the chain contexts `WinVerifyTrust` leaves in its
+state data (`WTHelperProvDataFromStateData`): an intermediate limited to
+server authentication or time stamping gives the signer's chain
+`CERT_TRUST_IS_NOT_VALID_FOR_USAGE`, and one limited to code signing or
+server authentication does the same to a timestamp authority's chain. The
+Authenticode chain policy itself does not look at usages, so they matter
+only because of what `WinVerifyTrust` asks for. On the scanned machine
+every certificate authority in a signature that is limited to other
+purposes is a time-stamping authority's, so no real signature there is
+ruled out this way.
+
+Microsoft's `authroot.stl` and `disallowedcert.stl` are signed by
+certificates whose only usage is Microsoft's root list signer
+(1.3.6.1.4.1.311.10.3.9), so `-A` judges those lists for that purpose;
+catalogs are judged for code signing.
+
 Distrusted certificates are those in Windows' Disallowed store and in its
 disallowed-certificate list (96 entries on that machine), or in a
 `-A disallowedcert.stl`. The list names each certificate by its signature
@@ -315,17 +350,21 @@ Windows' `CERT_SIGNATURE_HASH_PROP_ID` property is (it matches that
 property on 239 of the 241 certificates stored on that machine; the other
 2 are signed with MD2).
 
-A full scan of that machine with these rules (165,441 signed PE files, 182
+A full scan of that machine with these rules (165,442 signed PE files, 182
 trusted roots, 167 of them with restrictions, 142 certificates in the CA
-store, and 96 listed as distrusted) found no signature that a restriction
-or a distrusted certificate rules out, nested and timestamp signatures
-included, which matches Windows: the restricted roots that signers there
-chain to are trusted for code signing at the times they signed. Compared
-with the scan before restrictions, no file lost trust, and 28 gained it
-through an intermediate from the CA store (`Get-AuthenticodeSignature`
-reports all 28 as `Valid`). 5 signers have the lifetime-signing usage;
-their certificates have expired, so they are not `valid`, and none is
-trusted either (they chain to Microsoft's development root).
+store, and 96 listed as distrusted) found no signature that a restriction,
+a usage, or a distrusted certificate rules out, nested and timestamp
+signatures included, which matches Windows: the restricted roots that
+signers there chain to are trusted for code signing at the times they
+signed. Compared with the scan before restrictions, no file lost trust,
+and 28 gained it through an intermediate from the CA store
+(`Get-AuthenticodeSignature` reports all 28 as `Valid`). Checking usages
+changed only the 235 Certum timestamps above, whose root is now the one
+Windows reports. No signature on that machine uses RSA-PSS; those are
+tested with signatures made by .NET and OpenSSL. 5 signers have the
+lifetime-signing usage; their certificates have expired, so they are not
+`valid`, and none is trusted either (they chain to Microsoft's development
+root).
 
 The image hash covers the file up to the certificate table, leaving out the
 PE checksum and the certificate directory entry. This is the linear method

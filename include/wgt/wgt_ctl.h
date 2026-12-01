@@ -108,9 +108,12 @@ wgt_status wgt_ctl_cert_id(wgt_span subject_alg, wgt_span cert, const wgt_hash_p
 wgt_status wgt_ctl_root_policy(wgt_span attrs, wgt_trust_policy *out);
 
 /*
- * Checks the CTL's signature as wgt_catalog_verify does. Microsoft signs
- * its lists with certificates for CTL signing rather than code signing, so
- * WGT_AC_S_EKU is not set for them.
+ * Checks the CTL's signature as wgt_catalog_verify does, for the purpose
+ * its kind is signed for: code signing for a catalog, Microsoft's root
+ * list signer (1.3.6.1.4.1.311.10.3.9) for its root and disallowed lists,
+ * which is all their signer's certificate allows, and CTL signing
+ * (1.3.6.1.4.1.311.10.3.1) for any other list. WGT_AC_S_EKU reports code
+ * signing only, so it is not set for lists.
  */
 wgt_status wgt_ctl_verify(wgt_span der, const wgt_alloc *a, const wgt_ac_params *p,
                           wgt_ac_sig *out);

@@ -66,9 +66,9 @@ static void check_name(wgt_span name)
 
 int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
 {
+    static const uint8_t k_code_signing[] = { 0x2B, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x03 };
     wgt_span in = wgt_span_make(data, size);
-    wgt_sig_scheme scheme;
-    wgt_hash_alg hash;
+    wgt_sig_alg sa;
     wgt_pubkey key;
     wgt_x509 c;
     unsigned count = 0;
@@ -79,11 +79,21 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
             !inside(c.issuer, data, size) || !inside(c.subject, data, size) ||
             !inside(c.spki, data, size) || !inside(c.sig, data, size) ||
             !inside(c.ski, data, size) || !inside(c.aki, data, size) ||
+            !inside(c.eku, data, size) ||
             c.version < 1 || c.version > 3)
             WGT_FUZZ_TRAP();
         check_name(c.subject);
         check_name(c.issuer);
-        (void)wgt_x509_sig_alg(c.sig_alg, &scheme, &hash);
+        /* No list, or anyExtendedKeyUsage, allows every purpose; a list without it, not NULL. */
+        if (wgt_x509_eku_allows(&c, NULL, 0) !=
+            (!(c.flags & WGT_X509_F_EKU) || (c.flags & WGT_X509_F_EKU_ANY) != 0))
+            WGT_FUZZ_TRAP();
+        if ((c.flags & WGT_X509_F_EKU_CODE_SIGN) &&
+            !wgt_x509_eku_allows(&c, k_code_signing, sizeof k_code_signing))
+            WGT_FUZZ_TRAP();
+        if (wgt_x509_sig_alg(c.sig_alg, &sa) == WGT_OK && sa.scheme == WGT_SIG_RSA_PSS &&
+            (wgt_hash_size(sa.hash) == 0 || wgt_hash_size(sa.mgf_hash) == 0))
+            WGT_FUZZ_TRAP();
         if (wgt_pubkey_parse(c.spki, &key) == WGT_OK) {
             if (key.type == WGT_KEY_RSA && (key.n.len == 0 || key.n.p[0] == 0 ||
                                             key.e.len == 0 || key.e.p[0] == 0))

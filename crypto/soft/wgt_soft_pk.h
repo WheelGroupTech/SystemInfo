@@ -19,6 +19,7 @@ typedef struct wgt_rsa_scratch {
     uint32_t acc[WGT_RSA_MAX_LIMBS];
     uint32_t t[WGT_RSA_MAX_LIMBS + 2];
     uint8_t em[WGT_RSA_MAX_BYTES];
+    uint64_t hash_state[48];          /* RSA-PSS: one wgt_soft_hash_provider state */
 } wgt_rsa_scratch;
 
 /* A modulus with its Montgomery constants. */
@@ -53,8 +54,9 @@ typedef union wgt_soft_scratch {
     wgt_ec_scratch ec;
 } wgt_soft_scratch;
 
-wgt_status wgt_soft_rsa_verify(wgt_rsa_scratch *s, const wgt_pubkey *key, wgt_hash_alg hash,
-                               const uint8_t *digest, size_t dlen, wgt_span sig, bool bare);
+wgt_status wgt_soft_rsa_verify(wgt_rsa_scratch *s, const wgt_pubkey *key,
+                               const wgt_sig_alg *alg, const uint8_t *digest, size_t dlen,
+                               wgt_span sig);
 wgt_status wgt_soft_ecdsa_verify(wgt_ec_scratch *s, const wgt_pubkey *key,
                                  const uint8_t *digest, size_t dlen, wgt_span sig);
 

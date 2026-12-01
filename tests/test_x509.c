@@ -45,8 +45,7 @@ static void test_chain(void)
 {
     static uint8_t copy[sizeof k_cert_leaf];
     wgt_x509 root, inter, leaf, c;
-    wgt_sig_scheme scheme;
-    wgt_hash_alg hash;
+    wgt_sig_alg sa;
     const uint32_t ca = WGT_X509_F_CA | WGT_X509_F_KU | WGT_X509_F_KU_CERT_SIGN;
 
     WGT_CHECK(parse(k_cert_root, sizeof k_cert_root, &root));
@@ -85,11 +84,26 @@ static void test_chain(void)
     WGT_CHECK(parse(copy, sizeof copy, &c));
     WGT_CHECK(wgt_x509_valid_at(&c, FX_TS_TIME) == WGT_E_MALFORMED);
 
-    WGT_CHECK(wgt_x509_sig_alg(leaf.sig_alg, &scheme, &hash) == WGT_OK);
-    WGT_CHECK_EQ(scheme, WGT_SIG_RSA_PKCS1);
-    WGT_CHECK_EQ(hash, WGT_HASH_SHA256);
-    WGT_CHECK(wgt_x509_sig_alg(inter.sig_alg, &scheme, &hash) == WGT_OK);
-    WGT_CHECK_EQ(hash, WGT_HASH_SHA384);
+    /* Extended key usage: the leaf lists code signing; the others list nothing. */
+    {
+        static const uint8_t cs[] = { 0x2B, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x03 };
+        static const uint8_t tsp[] = { 0x2B, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x08 };
+
+        WGT_CHECK(wgt_x509_eku_allows(&leaf, cs, sizeof cs));
+        WGT_CHECK(!wgt_x509_eku_allows(&leaf, tsp, sizeof tsp));
+        WGT_CHECK(!wgt_x509_eku_allows(&leaf, cs, sizeof cs - 1));
+        WGT_CHECK(!wgt_x509_eku_allows(&leaf, NULL, 0));
+        WGT_CHECK(wgt_x509_eku_allows(&inter, tsp, sizeof tsp));
+        WGT_CHECK(wgt_x509_eku_allows(&root, NULL, 0));
+        WGT_CHECK(wgt_x509_eku_allows(NULL, cs, sizeof cs));
+        WGT_CHECK(leaf.eku.len == 10 && inter.eku.len == 0);
+    }
+
+    WGT_CHECK(wgt_x509_sig_alg(leaf.sig_alg, &sa) == WGT_OK);
+    WGT_CHECK_EQ(sa.scheme, WGT_SIG_RSA_PKCS1);
+    WGT_CHECK_EQ(sa.hash, WGT_HASH_SHA256);
+    WGT_CHECK(wgt_x509_sig_alg(inter.sig_alg, &sa) == WGT_OK);
+    WGT_CHECK_EQ(sa.hash, WGT_HASH_SHA384);
 
     /* Each link verifies, and only with the right issuer. */
     WGT_CHECK(issued(&leaf, &inter) == WGT_OK);
@@ -151,13 +165,77 @@ static void test_bad_certs(void)
 
     WGT_CHECK(wgt_x509_parse(NULL, &c) == WGT_E_INVALID_ARG);
     {
-        wgt_sig_scheme scheme;
-        wgt_hash_alg hash;
-        WGT_CHECK(wgt_x509_sig_alg(wgt_span_make("\x30\x03\x06\x01\x2A", 5), &scheme, NULL) ==
+        wgt_sig_alg sa;
+        WGT_CHECK(wgt_x509_sig_alg(wgt_span_make("\x30\x03\x06\x01\x2A", 5), NULL) ==
                   WGT_E_INVALID_ARG);
-        WGT_CHECK(wgt_x509_sig_alg(wgt_span_make("\x30\x03\x06\x01\x2A", 5), &scheme, &hash) ==
+        WGT_CHECK(wgt_x509_sig_alg(wgt_span_make("\x30\x03\x06\x01\x2A", 5), &sa) ==
                   WGT_E_UNSUPPORTED);
     }
+}
+
+/* id-RSASSA-PSS AlgorithmIdentifiers (RFC 4055 3.1), built from their parts. */
+static wgt_status pss_alg(const char *params, size_t len, wgt_sig_alg *out)
+{
+    static const uint8_t oid[] = { 0x06, 0x09, 0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x01, 0x0A };
+    static uint8_t b[256];
+
+    WGT_CHECK(len + sizeof oid + 2 <= sizeof b && len + sizeof oid < 0x80);
+    b[0] = 0x30;
+    b[1] = (uint8_t)(sizeof oid + len);
+    memcpy(b + 2, oid, sizeof oid);
+    memcpy(b + 2 + sizeof oid, params, len);
+    return wgt_x509_sig_alg(wgt_span_make(b, 2 + sizeof oid + len), out);
+}
+
+#define PSS(s, out) pss_alg((s), sizeof(s) - 1, (out))
+
+/* hashAlgorithm [0] sha256; maskGenAlgorithm [1] mgf1 sha256 (with NULL parameters) */
+#define P_H256 "\xA0\x0F\x30\x0D\x06\x09\x60\x86\x48\x01\x65\x03\x04\x02\x01\x05\x00"
+#define P_M256 "\xA1\x1C\x30\x1A\x06\x09\x2A\x86\x48\x86\xF7\x0D\x01\x01\x08" \
+               "\x30\x0D\x06\x09\x60\x86\x48\x01\x65\x03\x04\x02\x01\x05\x00"
+
+static void test_pss_params(void)
+{
+    wgt_sig_alg sa;
+
+    /* No parameters, or an empty SEQUENCE: all the defaults. */
+    WGT_CHECK(PSS("", &sa) == WGT_OK);
+    WGT_CHECK_EQ(sa.scheme, WGT_SIG_RSA_PSS);
+    WGT_CHECK_EQ(sa.hash, WGT_HASH_SHA1);
+    WGT_CHECK_EQ(sa.mgf_hash, WGT_HASH_SHA1);
+    WGT_CHECK_EQ(sa.salt_len, 20);
+    WGT_CHECK(PSS("\x30\x00", &sa) == WGT_OK);
+    WGT_CHECK_EQ(sa.hash, WGT_HASH_SHA1);
+
+    /* What CNG and OpenSSL write for SHA-256. */
+    WGT_CHECK(PSS("\x30\x34" P_H256 P_M256 "\xA2\x03\x02\x01\x20", &sa) == WGT_OK);
+    WGT_CHECK_EQ(sa.hash, WGT_HASH_SHA256);
+    WGT_CHECK_EQ(sa.mgf_hash, WGT_HASH_SHA256);
+    WGT_CHECK_EQ(sa.salt_len, 32);
+
+    /* The hash without its NULL, a long salt, and an explicit trailer of 1. */
+    WGT_CHECK(PSS("\x30\x1A\xA0\x0D\x30\x0B\x06\x09\x60\x86\x48\x01\x65\x03\x04\x02\x03"
+                  "\xA2\x04\x02\x02\x01\x00\xA3\x03\x02\x01\x01", &sa) == WGT_OK);
+    WGT_CHECK_EQ(sa.hash, WGT_HASH_SHA512);
+    WGT_CHECK_EQ(sa.mgf_hash, WGT_HASH_SHA1);
+    WGT_CHECK_EQ(sa.salt_len, 256);
+
+    /* Another trailer, mask generator, or hash is not offered. */
+    WGT_CHECK(PSS("\x30\x05\xA3\x03\x02\x01\x02", &sa) == WGT_E_UNSUPPORTED);
+    WGT_CHECK_EQ(sa.scheme, WGT_SIG_NONE);
+    WGT_CHECK(PSS("\x30\x0F\xA1\x0D\x30\x0B\x06\x09\x2A\x86\x48\x86\xF7\x0D\x01\x01\x09",
+                  &sa) == WGT_E_UNSUPPORTED);
+    WGT_CHECK(PSS("\x30\x10\xA0\x0E\x30\x0C\x06\x08\x2A\x86\x48\x86\xF7\x0D\x02\x05\x05\x00",
+                  &sa) == WGT_E_UNSUPPORTED);
+
+    /* Damaged: a negative or huge salt, fields out of order or repeated, trailing bytes. */
+    WGT_CHECK(PSS("\x30\x05\xA2\x03\x02\x01\x80", &sa) == WGT_E_MALFORMED);
+    WGT_CHECK(PSS("\x30\x08\xA2\x06\x02\x04\x01\x00\x00\x00", &sa) == WGT_E_MALFORMED);
+    WGT_CHECK(PSS("\x30\x16\xA2\x03\x02\x01\x20" P_H256, &sa) == WGT_E_MALFORMED);
+    WGT_CHECK(PSS("\x30\x0A\xA2\x03\x02\x01\x20\xA2\x03\x02\x01\x20", &sa) == WGT_E_MALFORMED);
+    WGT_CHECK(PSS("\x30\x00\x05\x00", &sa) == WGT_E_MALFORMED);
+    WGT_CHECK(PSS("\x05\x00", &sa) == WGT_E_MALFORMED);
+    WGT_CHECK(PSS("\x30\x06\xA2\x04\x02\x01\x20\x00", &sa) == WGT_E_MALFORMED);
 }
 
 /* Name ::= SEQUENCE OF SET OF SEQUENCE { OID 2.5.4.<type>, value } */
@@ -216,5 +294,6 @@ void test_x509(void)
     test_chain();
     test_bad_certs();
     test_names();
+    test_pss_params();
     WGT_CHECK_EQ(wgt_test_live_allocs(), 0);
 }

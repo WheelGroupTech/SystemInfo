@@ -76,15 +76,21 @@ WGT_BEGIN_DECLS
                                         then counted in chain_len), or a self-issued
                                         certificate in the chain that is an anchor;
                                         and nothing in wgt_ac_signer.distrust */
+#define WGT_AC_S_PSS           0x80u /* the signature is RSA-PSS (RFC 4056) */
 
 /* wgt_ac_signer.distrust: why a chain is not trusted although it may reach an anchor */
 #define WGT_AC_D_DISALLOWED 0x01u /* a certificate in the chain is distrusted */
-#define WGT_AC_D_PURPOSE    0x02u /* the anchor is not trusted for the signature's purpose:
-                                     code signing (CTL signing for Microsoft's lists) */
+#define WGT_AC_D_PURPOSE    0x02u /* the anchor is not trusted for the chain's purpose:
+                                     code signing for a signer (for lists, see
+                                     wgt_ctl_verify), time stamping for a timestamp's
+                                     authority */
 #define WGT_AC_D_DISABLED   0x04u /* the anchor was disabled (for this purpose) at or before
                                      the signature's time */
 #define WGT_AC_D_NOT_BEFORE 0x08u /* the signer's certificate was issued after the anchor
                                      stopped being trusted for new certificates */
+#define WGT_AC_D_USAGE      0x10u /* a certificate in the chain, the anchor included, has
+                                     an extendedKeyUsage that leaves out the chain's
+                                     purpose (as for WGT_AC_D_PURPOSE) */
 
 /* wgt_ac_timestamp.kind */
 #define WGT_AC_TS_NONE    0u

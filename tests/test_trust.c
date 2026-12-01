@@ -29,6 +29,9 @@ static const uint8_t k_code[] = { 0x30, 0x0A, 0x06, 0x08, 0x2B, 0x06, 0x01, 0x05
                                   0x05, 0x07, 0x03, 0x03 };
 static const uint8_t k_ts[] = { 0x30, 0x0A, 0x06, 0x08, 0x2B, 0x06, 0x01, 0x05,
                                 0x05, 0x07, 0x03, 0x08 };
+static const uint8_t k_code_ts[] = { 0x30, 0x14, 0x06, 0x08, 0x2B, 0x06, 0x01, 0x05, 0x05, 0x07,
+                                     0x03, 0x03, 0x06, 0x08, 0x2B, 0x06, 0x01, 0x05, 0x05, 0x07,
+                                     0x03, 0x08 };
 static const uint8_t k_any[] = { 0x30, 0x06, 0x06, 0x04, 0x55, 0x1D, 0x25, 0x00 };
 static const uint8_t k_none[] = { 0x30, 0x00 };
 static const uint8_t k_kp_code[] = { 0x2B, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x03 };
@@ -124,10 +127,13 @@ static void test_policy_set(void)
 
 /* ---- Policies in chains -------------------------------------------------- */
 
-/* A store over k_cert_root with one policy, and an optional distrusted certificate. */
+/*
+ * A store over k_cert_root (and k_cert_old_root after pstore_init2), each
+ * with a policy, and an optional distrusted certificate.
+ */
 typedef struct pstore {
-    wgt_span certs[1], subjects[1];
-    wgt_trust_policy pol[1];
+    wgt_span certs[2], subjects[2];
+    wgt_trust_policy pol[2];
     wgt_trust_list list;
     const uint8_t *bad;
     size_t bad_len;
@@ -175,6 +181,17 @@ static const wgt_trust_store *pstore_init(pstore *s)
     return &g_store;
 }
 
+static const wgt_trust_store *pstore_init2(pstore *s)
+{
+    const wgt_trust_store *ts = pstore_init(s);
+    size_t bad;
+
+    s->certs[1] = wgt_span_make(k_cert_old_root, sizeof k_cert_old_root);
+    wgt_trust_list_init(&s->list, s->certs, s->subjects, 2, &bad);
+    wgt_trust_list_set_policies(&s->list, s->pol);
+    return ts;
+}
+
 static wgt_status check_img(const uint8_t *img, size_t n, int64_t now, const wgt_trust_store *ts,
                             const wgt_trust_store *more, wgt_authenticode *ac)
 {
@@ -211,7 +228,7 @@ static void test_policy_chains(void)
     WGT_CHECK(g->ts.flags & WGT_AC_TS_VERIFIED);
     WGT_CHECK(s.distrust_calls >= 5); /* leaf, intermediate, root; authority, root */
 
-    /* Purposes: the signer needs code signing; the timestamp's chain needs none. */
+    /* Purposes: the signer needs code signing, the timestamp's authority time stamping. */
     ts = pstore_init(&s);
     WGT_CHECK(wgt_trust_policy_set(&s.pol[0], WGT_PROP_ENHKEY_USAGE,
                                    wgt_span_make(k_server, sizeof k_server)) == WGT_OK);
@@ -221,13 +238,22 @@ static void test_policy_chains(void)
     WGT_CHECK_EQ(r->flags & WGT_AC_S_TRUSTED, 0);
     WGT_CHECK(r->flags & WGT_AC_S_CHAIN_OK);
     WGT_CHECK(r->root_name_len != 0);
-    WGT_CHECK_EQ(tsa->trust_status, WGT_OK);
-    WGT_CHECK(g->ts.flags & WGT_AC_TS_VERIFIED);
+    WGT_CHECK_EQ(tsa->distrust, WGT_AC_D_PURPOSE);
+    WGT_CHECK_EQ(g->ts.flags & WGT_AC_TS_VERIFIED, 0);
     ts = pstore_init(&s);
     WGT_CHECK(wgt_trust_policy_set(&s.pol[0], WGT_PROP_ENHKEY_USAGE,
                                    wgt_span_make(k_code, sizeof k_code)) == WGT_OK);
     WGT_CHECK(check_img(img, n, T_2100, ts, NULL, &ac) == WGT_OK);
     WGT_CHECK_EQ(r->trust_status, WGT_OK);
+    WGT_CHECK_EQ(tsa->distrust, WGT_AC_D_PURPOSE);
+    WGT_CHECK_EQ(g->ts.flags & WGT_AC_TS_VERIFIED, 0);
+    ts = pstore_init(&s);
+    WGT_CHECK(wgt_trust_policy_set(&s.pol[0], WGT_PROP_ENHKEY_USAGE,
+                                   wgt_span_make(k_code_ts, sizeof k_code_ts)) == WGT_OK);
+    WGT_CHECK(check_img(img, n, T_2100, ts, NULL, &ac) == WGT_OK);
+    WGT_CHECK_EQ(r->trust_status, WGT_OK);
+    WGT_CHECK_EQ(tsa->trust_status, WGT_OK);
+    WGT_CHECK(g->ts.flags & WGT_AC_TS_VERIFIED);
     ts = pstore_init(&s);
     WGT_CHECK(wgt_trust_policy_set(&s.pol[0], WGT_PROP_ENHKEY_USAGE,
                                    wgt_span_make(k_any, sizeof k_any)) == WGT_OK);
@@ -256,9 +282,16 @@ static void test_policy_chains(void)
     WGT_CHECK_EQ(g->flags & WGT_AC_TIME_FROM_TS, 0);
     WGT_CHECK_EQ(r->distrust, WGT_AC_D_DISABLED);
     WGT_CHECK_EQ(r->time_status, WGT_E_EXPIRED);
-    /* Disabled only for time stamping: no chain here asks for that purpose. */
+    /* Disabled only for time stamping: the authority, not the signer. */
     WGT_CHECK(wgt_trust_policy_set(&s.pol[0], WGT_PROP_DISALLOWED_ENHKEY_USAGE,
                                    wgt_span_make(k_ts, sizeof k_ts)) == WGT_OK);
+    WGT_CHECK(check_img(img, n, T_2100, ts, NULL, &ac) == WGT_OK);
+    WGT_CHECK_EQ(r->trust_status, WGT_OK);
+    WGT_CHECK_EQ(tsa->distrust, WGT_AC_D_DISABLED);
+    WGT_CHECK_EQ(g->ts.flags & WGT_AC_TS_VERIFIED, 0);
+    /* Disabled for server authentication: neither. */
+    WGT_CHECK(wgt_trust_policy_set(&s.pol[0], WGT_PROP_DISALLOWED_ENHKEY_USAGE,
+                                   wgt_span_make(k_server, sizeof k_server)) == WGT_OK);
     WGT_CHECK(check_img(img, n, T_2100, ts, NULL, &ac) == WGT_OK);
     WGT_CHECK_EQ(r->trust_status, WGT_OK);
     WGT_CHECK_EQ(tsa->trust_status, WGT_OK);
@@ -313,6 +346,84 @@ static void test_policy_chains(void)
     WGT_CHECK(check_img(img, n, T_2100, ts, NULL, &ac) == WGT_OK);
     WGT_CHECK_EQ(r->trust_status, WGT_E_DISTRUSTED);
     WGT_CHECK_EQ(r->distrust, WGT_AC_D_DISALLOWED);
+    WGT_CHECK_EQ(wgt_test_live_allocs(), 0);
+}
+
+/* ---- Extended key usage, other paths, and RSA-PSS ------------------------ */
+
+static void test_usage_paths(void)
+{
+    static wgt_authenticode ac;
+    const wgt_ac_sig *g = &ac.sig[0];
+    const wgt_ac_signer *r = &g->signer, *tsa = &g->ts.tsa;
+    const wgt_trust_store *ts;
+    pstore s;
+
+    /* An intermediate whose extended key usage leaves out code signing. */
+    ts = pstore_init(&s);
+    WGT_CHECK(check_img(k_pe_eku_inter, sizeof k_pe_eku_inter, FX_TS_TIME, ts, NULL, &ac) ==
+              WGT_OK);
+    WGT_CHECK_EQ(r->status, WGT_OK);
+    WGT_CHECK(r->flags & WGT_AC_S_CHAIN_OK);
+    WGT_CHECK(r->flags & WGT_AC_S_EKU); /* the signer's own certificate is fine */
+    WGT_CHECK_EQ(r->trust_status, WGT_E_DISTRUSTED);
+    WGT_CHECK_EQ(r->distrust, WGT_AC_D_USAGE);
+    WGT_CHECK_EQ(r->chain_len, 3);
+
+    /* A timestamp's authority under an intermediate for code signing only. */
+    ts = pstore_init(&s);
+    WGT_CHECK(check_img(k_pe_ts_usage, sizeof k_pe_ts_usage, T_2100, ts, NULL, &ac) == WGT_OK);
+    WGT_CHECK_EQ(g->ts.kind, WGT_AC_TS_RFC3161);
+    WGT_CHECK(tsa->flags & WGT_AC_S_SIG_OK);
+    WGT_CHECK(tsa->flags & WGT_AC_S_EKU);
+    WGT_CHECK_EQ(tsa->distrust, WGT_AC_D_USAGE);
+    WGT_CHECK_EQ(g->ts.flags & WGT_AC_TS_VERIFIED, 0);
+    WGT_CHECK_EQ(r->trust_status, WGT_OK);
+    WGT_CHECK_EQ(r->time_status, WGT_E_EXPIRED); /* judged in 2100 */
+
+    /*
+     * Another path: the root is not trusted for code signing, but the
+     * signature carries a cross-certificate for its key from the old root,
+     * which is. As Windows does with Certum Trusted Network CA 2.
+     */
+    ts = pstore_init2(&s);
+    WGT_CHECK(wgt_trust_policy_set(&s.pol[0], WGT_PROP_ENHKEY_USAGE,
+                                   wgt_span_make(k_server, sizeof k_server)) == WGT_OK);
+    WGT_CHECK(check_img(k_pe_cross_valid, sizeof k_pe_cross_valid, FX_TS_TIME, ts, NULL, &ac) ==
+              WGT_OK);
+    WGT_CHECK_EQ(r->trust_status, WGT_OK);
+    WGT_CHECK_EQ(r->distrust, 0);
+    WGT_CHECK_EQ(r->chain_len, 4); /* leaf, intermediate, cross-certificate, old root */
+    WGT_CHECK(r->root_name_len >= 15 && memcmp(r->root_name, "SystemInfo Old ", 15) == 0);
+    WGT_CHECK_EQ(r->time_status, WGT_OK);
+    /* When the old root is restricted too, the first path's reason stands. */
+    WGT_CHECK(wgt_trust_policy_set(&s.pol[1], WGT_PROP_ENHKEY_USAGE,
+                                   wgt_span_make(k_server, sizeof k_server)) == WGT_OK);
+    WGT_CHECK(check_img(k_pe_cross_valid, sizeof k_pe_cross_valid, FX_TS_TIME, ts, NULL, &ac) ==
+              WGT_OK);
+    WGT_CHECK_EQ(r->trust_status, WGT_E_DISTRUSTED);
+    WGT_CHECK_EQ(r->distrust, WGT_AC_D_PURPOSE);
+    WGT_CHECK_EQ(r->chain_len, 3);
+    /* Without the cross-certificate there is no other path. */
+    ts = pstore_init2(&s);
+    WGT_CHECK(wgt_trust_policy_set(&s.pol[0], WGT_PROP_ENHKEY_USAGE,
+                                   wgt_span_make(k_server, sizeof k_server)) == WGT_OK);
+    WGT_CHECK(check_img(k_pe_rsa_chain, sizeof k_pe_rsa_chain, FX_TS_TIME, ts, NULL, &ac) ==
+              WGT_OK);
+    WGT_CHECK_EQ(r->distrust, WGT_AC_D_PURPOSE);
+
+    /* RSA-PSS for the signer and for the leaf certificate. */
+    ts = pstore_init(&s);
+    WGT_CHECK(check_img(k_pe_pss, sizeof k_pe_pss, FX_TS_TIME, ts, NULL, &ac) == WGT_OK);
+    WGT_CHECK_EQ(g->status, WGT_OK);
+    WGT_CHECK(g->flags & WGT_AC_CONTENT_OK);
+    WGT_CHECK_EQ(r->status, WGT_OK);
+    WGT_CHECK(r->flags & WGT_AC_S_PSS);
+    WGT_CHECK(r->flags & WGT_AC_S_CHAIN_OK);
+    WGT_CHECK_EQ(r->chain_len, 3);
+    WGT_CHECK_EQ(r->trust_status, WGT_OK);
+    WGT_CHECK_EQ(r->key, WGT_KEY_RSA);
+    WGT_CHECK(g->flags & WGT_AC_DIGEST_OK);
     WGT_CHECK_EQ(wgt_test_live_allocs(), 0);
 }
 
@@ -555,7 +666,7 @@ static void test_ctl_verify(void)
     WGT_CHECK(sig.flags & WGT_AC_CONTENT_OK);
     WGT_CHECK_EQ(sig.signer.trust_status, WGT_OK);
 
-    /* Lists are judged for CTL signing, catalogs for code signing. */
+    /* Lists are judged for root list signing, catalogs for code signing. */
     memset(pol, 0, sizeof pol);
     WGT_CHECK(wgt_trust_policy_set(&pol[0], WGT_PROP_ENHKEY_USAGE,
                                    wgt_span_make(k_code, sizeof k_code)) == WGT_OK);
@@ -583,6 +694,7 @@ void test_policy(void)
 {
     test_policy_set();
     test_policy_chains();
+    test_usage_paths();
     test_intermediates();
     test_lifetime();
     test_ctl_parse();
