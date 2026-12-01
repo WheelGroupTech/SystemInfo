@@ -15,4 +15,5 @@ set(WGT_CORE_SOURCES
     x509/wgt_trust.c
     sig/wgt_authenticode.c
     sig/wgt_catalog.c
+    sig/wgt_ctl.c
 )

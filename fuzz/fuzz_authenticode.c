@@ -3,10 +3,11 @@
  * fuzz_authenticode.c - libFuzzer target for PE layout, DER, the
  * Authenticode signature parser, and chains to trust anchors.
  *
- * Each input is checked twice: without a trust store, and trusting every
+ * Each input is checked three times: without a trust store; trusting every
  * piece of the input that is shaped like a DER SEQUENCE, so that the
- * certificates it carries also serve as anchors. The image hashes a
- * catalog would list are asked for too.
+ * certificates it carries also serve as anchors; and with those pieces
+ * offered as intermediates as well. The image hashes a catalog would list
+ * are asked for too.
  */
 #include <stdlib.h>
 #include <string.h>
@@ -45,6 +46,9 @@ static void fz_free(void *ctx, void *ptr, size_t size)
 
 static const wgt_alloc g_heap = { NULL, fz_alloc, fz_free };
 
+/* Certificates offered as intermediates, which chains may also use. */
+static uint32_t g_offered;
+
 /* Flags and statuses of one signer must agree. */
 static void check_signer(const wgt_ac_signer *r, uint32_t certs, bool trust)
 {
@@ -65,7 +69,8 @@ static void check_signer(const wgt_ac_signer *r, uint32_t certs, bool trust)
     /* An anchor that is not carried adds one. */
     if ((r->flags & WGT_AC_S_CHAIN_OK) &&
         (r->chain_len == 0 ||
-         (uint64_t)r->chain_len > (uint64_t)certs + ((r->flags & WGT_AC_S_TRUSTED) ? 1u : 0u)))
+         (uint64_t)r->chain_len >
+             (uint64_t)certs + g_offered + ((r->flags & WGT_AC_S_TRUSTED) ? 1u : 0u)))
         WGT_FUZZ_TRAP();
     if (r->name_len > WGT_AC_NAME_MAX || r->root_name_len > WGT_AC_NAME_MAX ||
         r->expired_name_len > WGT_AC_NAME_MAX)
@@ -147,6 +152,7 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
     wgt_status st;
     size_t n, bad;
 
+    g_offered = 0;
     wgt_mem_reader_init(&m, wgt_span_make(data, size));
     st = wgt_pe_parse(&m.reader, &pe);
     if (st == WGT_OK && pe.cert_size != 0 && pe.cert_off == 0)
@@ -169,6 +175,12 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
     if (bad > n)
         WGT_FUZZ_TRAP();
     p.trust = &list.store;
+    wgt_mem_reader_init(&m, wgt_span_make(data, size));
+    st = wgt_authenticode_check(&m.reader, &g_heap, &p, &ac);
+    check_result(&ac, st, true);
+    /* The same certificates offered as intermediates too. */
+    p.intermediates = &list.store;
+    g_offered = (uint32_t)n;
     wgt_mem_reader_init(&m, wgt_span_make(data, size));
     st = wgt_authenticode_check(&m.reader, &g_heap, &p, &ac);
     check_result(&ac, st, true);

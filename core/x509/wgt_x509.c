@@ -28,6 +28,8 @@ static const uint8_t oid_kp_time_stamping[] = { /* 1.3.6.1.5.5.7.3.8 */
     0x2B, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x08 };
 static const uint8_t oid_kp_code_signing[] = { /* 1.3.6.1.5.5.7.3.3 */
     0x2B, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x03 };
+static const uint8_t oid_kp_lifetime_signing[] = { /* 1.3.6.1.4.1.311.10.3.13 */
+    0x2B, 0x06, 0x01, 0x04, 0x01, 0x82, 0x37, 0x0A, 0x03, 0x0D };
 
 /* Name attribute types (2.5.4.n). */
 static const uint8_t oid_cn[] = { 0x55, 0x04, 0x03 };
@@ -147,6 +149,8 @@ static wgt_status ext_eku(wgt_span v, wgt_x509 *out)
             out->flags |= WGT_X509_F_EKU_TIME_STAMP;
         else if (OID_IS(&oid, oid_eku_any))
             out->flags |= WGT_X509_F_EKU_ANY;
+        else if (OID_IS(&oid, oid_kp_lifetime_signing))
+            out->flags |= WGT_X509_F_EKU_LIFETIME;
     }
     return WGT_OK;
 }

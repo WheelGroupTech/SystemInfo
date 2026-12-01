@@ -55,3 +55,7 @@ jobs:
         run: |
           cp -r fuzz/corpus/catalog corpus-catalog
           ./build/fuzz/fuzz_catalog -max_total_time=60 -max_len=8192 corpus-catalog
+      - name: Fuzz wgt_ctl_parse and wgt_ctl_verify with trust policies for 1 minute
+        run: |
+          cp -r fuzz/corpus/ctl corpus-ctl
+          ./build/fuzz/fuzz_ctl -max_total_time=60 -max_len=8192 corpus-ctl

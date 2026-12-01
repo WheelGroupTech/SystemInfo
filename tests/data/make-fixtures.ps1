@@ -25,6 +25,12 @@ by .NET:
   cat_v2/v1   catalogs (makecat, versions 2 and 1) listing an unsigned
               image, rsa_chain's image, and a text file, signed by
               rsa_chain's signer and timestamped like ts_nested.
+  leaf_only   rsa_chain's signer, carrying no other certificate.
+  lifetime    signed by a leaf with the lifetime-signing usage, with an
+              RFC 3161 token like ts_nested's.
+  ctl_roots   trust lists in the formats of Windows' authroot.stl and
+  ctl_disallowed  disallowedcert.stl, encoded here and signed by
+              rsa_chain's signer (makecat only makes catalogs).
 
 signtool can only timestamp through a network service, so the timestamps
 are added afterwards: the signature is decoded with SignedCms, the
@@ -205,7 +211,8 @@ Emit ''
 $now = [DateTimeOffset]::UtcNow.Date
 $serial = 0
 function New-Cert($subject, $key, $issuerCert, $issuerKey, $hash, [switch] $Ca, [switch] $CodeSigning,
-                  [switch] $TimeStamping, $NotBefore = $now.AddDays(-1), $NotAfter = $null) {
+                  [switch] $TimeStamping, [string[]] $Ekus = @(), $NotBefore = $now.AddDays(-1),
+                  $NotAfter = $null) {
     if ($key -is [RSA]) {
         $req = [CertificateRequest]::new($subject, $key, $hash, [RSASignaturePadding]::Pkcs1)
     } else {
@@ -222,6 +229,7 @@ function New-Cert($subject, $key, $issuerCert, $issuerKey, $hash, [switch] $Ca, 
     if ($CodeSigning -or $TimeStamping) {
         $eku = [OidCollection]::new()
         [void]$eku.Add([Oid]::new($(if ($CodeSigning) { '1.3.6.1.5.5.7.3.3' } else { '1.3.6.1.5.5.7.3.8' })))
+        foreach ($o in $Ekus) { [void]$eku.Add([Oid]::new($o)) }
         $req.CertificateExtensions.Add([X509EnhancedKeyUsageExtension]::new($eku, [bool]$TimeStamping))
     }
     $ski = [X509SubjectKeyIdentifierExtension]::new($req.PublicKey, $false)
@@ -441,6 +449,168 @@ $ecKey = [ECDsa]::Create([ECCurve]::CreateFromFriendlyName('nistP256'))
 $ec = New-Cert 'CN=SystemInfo Test EC Signer, O=SystemInfo Tests' $ecKey $null $null ([HashAlgorithmName]::SHA256) -CodeSigning
 $ecImage = Sign-Image 'ec_leaf' $ec @()
 
+# rsa_chain's signer alone: its issuer must come from elsewhere.
+$leafOnlyImage = Sign-Image 'leaf_only' $leaf @()
+
+# A lifetime-signing leaf: its signatures expire with it, timestamp or not.
+$lifeKey = [RSA]::Create(2048)
+$life = New-Cert 'CN=SystemInfo Test Lifetime Signer, O=SystemInfo Tests' $lifeKey $inter $interKey ([HashAlgorithmName]::SHA256) -CodeSigning -Ekus '1.3.6.1.4.1.311.10.3.13'
+$life = [RSACertificateExtensions]::CopyWithPrivateKey($life, $lifeKey)
+$lifeImage = Sign-Image 'lifetime' $life @($inter, $root)
+$dd, $off, $blob = Get-SignatureBlob $lifeImage
+$cms = [SignedCms]::new()
+$cms.Decode($blob)
+$token = New-Rfc3161Token $cms.SignerInfos[0].GetSignature() $tsa $tsTime
+$cms.SignerInfos[0].AddUnsignedAttribute([AsnEncodedData]::new('1.3.6.1.4.1.311.3.3.1', $token))
+$lifeImage = Set-SignatureBlob $lifeImage $cms.Encode()
+
+# ---- Certificate trust lists -----------------------------------------------
+
+# Windows' own certificate properties, for independent expected values.
+Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+public static class WgtCertProp {
+    [DllImport("crypt32.dll", SetLastError = true)]
+    static extern bool CertGetCertificateContextProperty(IntPtr ctx, uint id, byte[] data, ref uint len);
+    public static byte[] Get(IntPtr ctx, uint id) {
+        uint n = 0;
+        if (!CertGetCertificateContextProperty(ctx, id, null, ref n)) return null;
+        byte[] b = new byte[n];
+        if (!CertGetCertificateContextProperty(ctx, id, b, ref n)) return null;
+        return b;
+    }
+}
+'@
+$interSigHash = [WgtCertProp]::Get($inter.Handle, 15) # CERT_SIGNATURE_HASH_PROP_ID
+$interKeyMd5 = [WgtCertProp]::Get($inter.Handle, 25)  # CERT_SUBJECT_PUBLIC_KEY_MD5_HASH_PROP_ID
+if (-not $interSigHash -or -not $interKeyMd5) { throw 'certificate properties not available' }
+
+function New-Asn { return [System.Formats.Asn1.AsnWriter]::new([System.Formats.Asn1.AsnEncodingRules]::DER) }
+
+# A SEQUENCE OF OBJECT IDENTIFIER, as Windows stores purpose lists.
+function New-OidList([string[]] $oids) {
+    $w = New-Asn
+    [void]$w.PushSequence()
+    foreach ($o in $oids) { $w.WriteObjectIdentifier($o) }
+    $w.PopSequence()
+    return , $w.Encode()
+}
+
+function New-FileTime([DateTimeOffset] $t) { return , [BitConverter]::GetBytes([long]$t.ToFileTime()) }
+
+# The CTL_INFO SEQUENCE: entries are @{ Id = bytes; Attrs = @(@{ Oid; Value }) }.
+function New-CtlInfo([string] $usage, [string] $subjectAlg, $entries) {
+    $w = New-Asn
+    [void]$w.PushSequence()
+    [void]$w.PushSequence(); $w.WriteObjectIdentifier($usage); $w.PopSequence()
+    $w.WriteOctetString([Text.Encoding]::Unicode.GetBytes("SystemInfo test list`0"))
+    $w.WriteInteger(7)
+    $w.WriteUtcTime($tsTime)
+    [void]$w.PushSequence(); $w.WriteObjectIdentifier($subjectAlg); $w.WriteNull(); $w.PopSequence()
+    [void]$w.PushSequence()
+    foreach ($e in $entries) {
+        [void]$w.PushSequence()
+        $w.WriteOctetString($e.Id)
+        if ($e.Attrs.Count -gt 0) {
+            [void]$w.PushSetOf()
+            foreach ($a in $e.Attrs) {
+                [void]$w.PushSequence()
+                $w.WriteObjectIdentifier($a.Oid)
+                [void]$w.PushSetOf(); $w.WriteOctetString($a.Value); $w.PopSetOf()
+                $w.PopSequence()
+            }
+            $w.PopSetOf()
+        }
+        $w.PopSequence()
+    }
+    $w.PopSequence()
+    $w.PopSequence()
+    return , $w.Encode()
+}
+
+# A PKCS#7 v1.5 SignedData over ctl as Windows makes them: the content is
+# the CTL SEQUENCE itself, and messageDigest covers its contents octets.
+# .NET's SignedCms would wrap it in an OCTET STRING instead.
+function New-SignedCtl([byte[]] $ctl, $signer, $signerKey, [X509Certificate2[]] $certs) {
+    $hdr = if ($ctl[1] -lt 0x80) { 2 } else { 2 + ($ctl[1] -band 0x7F) }
+    $digest = [SHA256]::HashData([byte[]]$ctl[$hdr..($ctl.Length - 1)])
+    $oidCtl = '1.3.6.1.4.1.311.10.1'
+
+    $a = New-Asn
+    [void]$a.PushSetOf()
+    [void]$a.PushSequence(); $a.WriteObjectIdentifier('1.2.840.113549.1.9.3')
+    [void]$a.PushSetOf(); $a.WriteObjectIdentifier($oidCtl); $a.PopSetOf(); $a.PopSequence()
+    [void]$a.PushSequence(); $a.WriteObjectIdentifier('1.2.840.113549.1.9.4')
+    [void]$a.PushSetOf(); $a.WriteOctetString($digest); $a.PopSetOf(); $a.PopSequence()
+    $a.PopSetOf()
+    $attrs = $a.Encode()
+    $sig = $signerKey.SignData($attrs, [HashAlgorithmName]::SHA256, [RSASignaturePadding]::Pkcs1)
+    $attrs[0] = 0xA0 # [0] IMPLICIT in the SignerInfo; the signature covers the SET
+
+    $w = New-Asn
+    [void]$w.PushSequence()
+    $w.WriteObjectIdentifier('1.2.840.113549.1.7.2')
+    [void]$w.PushSequence([System.Formats.Asn1.Asn1Tag]::new([System.Formats.Asn1.TagClass]::ContextSpecific, 0, $true))
+    [void]$w.PushSequence()
+    $w.WriteInteger(1)
+    [void]$w.PushSetOf()
+    [void]$w.PushSequence(); $w.WriteObjectIdentifier($oidSha256); $w.WriteNull(); $w.PopSequence()
+    $w.PopSetOf()
+    [void]$w.PushSequence()
+    $w.WriteObjectIdentifier($oidCtl)
+    [void]$w.PushSequence([System.Formats.Asn1.Asn1Tag]::new([System.Formats.Asn1.TagClass]::ContextSpecific, 0, $true))
+    $w.WriteEncodedValue($ctl)
+    $w.PopSequence([System.Formats.Asn1.Asn1Tag]::new([System.Formats.Asn1.TagClass]::ContextSpecific, 0, $true))
+    $w.PopSequence()
+    [void]$w.PushSetOf([System.Formats.Asn1.Asn1Tag]::new([System.Formats.Asn1.TagClass]::ContextSpecific, 0, $true))
+    foreach ($c in $certs) { $w.WriteEncodedValue($c.RawData) }
+    $w.PopSetOf([System.Formats.Asn1.Asn1Tag]::new([System.Formats.Asn1.TagClass]::ContextSpecific, 0, $true))
+    [void]$w.PushSetOf()
+    [void]$w.PushSequence()
+    $w.WriteInteger(1)
+    [void]$w.PushSequence()
+    $w.WriteEncodedValue($signer.IssuerName.RawData)
+    $w.WriteInteger([Numerics.BigInteger]::new([byte[]]$signer.SerialNumberBytes.ToArray(), $true, $true))
+    $w.PopSequence()
+    [void]$w.PushSequence(); $w.WriteObjectIdentifier($oidSha256); $w.WriteNull(); $w.PopSequence()
+    $w.WriteEncodedValue($attrs)
+    [void]$w.PushSequence(); $w.WriteObjectIdentifier('1.2.840.113549.1.1.1'); $w.WriteNull(); $w.PopSequence()
+    $w.WriteOctetString($sig)
+    $w.PopSequence()
+    $w.PopSetOf()
+    $w.PopSequence()
+    $w.PopSequence([System.Formats.Asn1.Asn1Tag]::new([System.Formats.Asn1.TagClass]::ContextSpecific, 0, $true))
+    $w.PopSequence()
+    $der = $w.Encode()
+
+    # Check it with Windows' own CMS code before using it.
+    $check = [SignedCms]::new()
+    $check.Decode($der)
+    $check.CheckSignature($true)
+    return , $der
+}
+
+$prop = '1.3.6.1.4.1.311.10.11.'
+$ctlNotBefore = $tsTime.AddDays(1)
+$ctlDisabled = $tsTime.AddDays(-2)
+$rootsCtl = New-CtlInfo '1.3.6.1.4.1.311.10.3.9' $oidSha1 @(
+    @{ Id = $root.GetCertHash(); Attrs = @(
+        @{ Oid = "${prop}11"; Value = [Text.Encoding]::Unicode.GetBytes("SystemInfo Test Root`0") },
+        @{ Oid = "${prop}9"; Value = (New-OidList @('1.3.6.1.5.5.7.3.1', '1.3.6.1.5.5.7.3.3')) },
+        @{ Oid = "${prop}104"; Value = [byte[]]::new(8) },
+        @{ Oid = "${prop}126"; Value = (New-FileTime $ctlNotBefore) },
+        @{ Oid = "${prop}127"; Value = (New-OidList @('1.3.6.1.5.5.7.3.3')) }) },
+    @{ Id = $oldRoot.GetCertHash(); Attrs = @(
+        @{ Oid = "${prop}104"; Value = (New-FileTime $ctlDisabled) },
+        @{ Oid = "${prop}122"; Value = (New-OidList @('1.3.6.1.5.5.7.3.8')) }) },
+    @{ Id = [byte[]](1..20); Attrs = @() })
+$ctlRoots = New-SignedCtl $rootsCtl $leaf $leafKey @($leaf, $inter)
+$disallowedCtl = New-CtlInfo '1.3.6.1.4.1.311.10.3.30' "${prop}15" @(
+    @{ Id = [byte[]](0xA0..0xAF); Attrs = @() },
+    @{ Id = $interSigHash; Attrs = @() })
+$ctlDisallowed = New-SignedCtl $disallowedCtl $leaf $leafKey @($leaf, $inter)
+
 # ---- Catalogs --------------------------------------------------------------
 
 # An unsigned image whose size is not a multiple of 8, so that its catalog
@@ -501,6 +671,15 @@ Emit '   the bare-digest form (no DigestInfo) that old authorities made. */'
 Emit "#define FX_TS_CS_SIG_OFF $($csOff)u"
 Emit-Bytes 'k_ts_cs_bare_sig' $csBare
 Emit ''
+Emit '/* rsa_chain''s signer alone, without its intermediate. */'
+Emit-Bytes 'k_pe_leaf_only' $leafOnlyImage
+Emit '/* Signed by a lifetime-signing leaf issued by the intermediate; an RFC 3161'
+Emit '   token at FX_TS_TIME. */'
+Emit-Bytes 'k_pe_lifetime' $lifeImage
+Emit ''
+Emit '/* Every certificate here but the old root and the cross-certificates. */'
+Emit "#define FX_CERT_NOT_BEFORE $([DateTimeOffset]::new($leaf.NotBefore.ToUniversalTime()).ToUnixTimeSeconds())LL"
+Emit ''
 Emit '/* rsa_chain plus an expired cross-certificate for the root, issued by'
 Emit '   "SystemInfo Old Root". */'
 Emit-Bytes 'k_pe_cross' $crossImage
@@ -524,6 +703,22 @@ Emit-Bytes 'k_pe_plain' $plainImage
 Emit-Bytes 'k_cat_text' $textFile
 Emit-Bytes 'k_cat_v2' $catV2
 Emit-Bytes 'k_cat_v1' $catV1
+Emit ''
+Emit '/* A root list in the format of authroot.stl, signed by rsa_chain''s signer:'
+Emit '   k_cert_root (by SHA-1) for server authentication and code signing, not'
+Emit '   trusted for code signing in certificates issued from FX_CTL_NOT_BEFORE,'
+Emit '   with a zero disable time; k_cert_old_root disabled for time stamping'
+Emit '   from FX_CTL_DISABLED; and an unknown root with no attributes. */'
+Emit "#define FX_CTL_NOT_BEFORE $($ctlNotBefore.ToUnixTimeSeconds())LL"
+Emit "#define FX_CTL_DISABLED $($ctlDisabled.ToUnixTimeSeconds())LL"
+Emit-Bytes 'k_ctl_roots' $ctlRoots
+Emit '/* A disallowed list in the format of disallowedcert.stl, naming'
+Emit '   certificates by signature hash: 16 bytes A0..AF, then k_cert_inter. */'
+Emit-Bytes 'k_ctl_disallowed' $ctlDisallowed
+Emit '/* Windows'' own signature hash (property 15) and public key MD5 (25) of'
+Emit '   k_cert_inter. */'
+Emit-Bytes 'k_cert_inter_sig_hash' $interSigHash
+Emit-Bytes 'k_cert_inter_key_md5' $interKeyMd5
 
 Remove-Item -Recurse -Force $work
 
@@ -541,6 +736,10 @@ $seeds = @{
     'x509/ec.der'                = $ec.RawData
     'catalog/v2.cat'             = $catV2
     'catalog/v1.cat'             = $catV1
+    'authenticode/leaf_only.bin' = $leafOnlyImage
+    'authenticode/lifetime.bin'  = $lifeImage
+    'ctl/roots.stl'              = $ctlRoots
+    'ctl/disallowed.stl'         = $ctlDisallowed
 }
 foreach ($s in $seeds.GetEnumerator()) {
     $path = Join-Path $corpus $s.Key

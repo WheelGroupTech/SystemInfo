@@ -807,6 +807,8 @@ static void test_trust(void)
     WGT_CHECK_EQ(r->trust_status, WGT_E_NOT_FOUND);
 
     /* A store that returns a certificate with another name is ignored. */
+    memset(&any, 0, sizeof any);
+    memset(&bad_store, 0, sizeof bad_store);
     any.ctx = &ec;
     any.find_fn = any_find;
     WGT_CHECK(check_trust(k_pe_rsa_chain, sizeof k_pe_rsa_chain, &ac, true, FX_TS_TIME, &any) ==

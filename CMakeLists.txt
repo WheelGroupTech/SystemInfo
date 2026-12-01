@@ -47,17 +47,17 @@ if(WGT_BUILD_TOOLS)
         set(WGTSCAN_OS tools/wgtscan/walk_posix.c tools/wgtscan/roots_posix.c)
     endif()
     add_executable(wgtscan tools/wgtscan/main.c tools/wgtscan/roots.c tools/wgtscan/catalogs.c
-                   tools/wgtscan/links.c
+                   tools/wgtscan/links.c tools/wgtscan/distrust.c
                    ${WGTSCAN_OS})
     target_link_libraries(wgtscan PRIVATE wgt_pal wgt_crypto_soft)
     if(WIN32)
-        target_link_libraries(wgtscan PRIVATE shell32 crypt32)
+        target_link_libraries(wgtscan PRIVATE shell32 crypt32 advapi32)
     endif()
     wgt_warnings(wgtscan)
 endif()
 
 # fuzz/fuzz_<name>.c for each name.
-set(WGT_FUZZ_TARGETS detect authenticode x509 catalog)
+set(WGT_FUZZ_TARGETS detect authenticode x509 catalog ctl)
 
 # ---- Tests ----------------------------------------------------------------
 if(WGT_BUILD_TESTS)
@@ -65,7 +65,7 @@ if(WGT_BUILD_TESTS)
     add_executable(wgt_tests tests/test_main.c tests/test_core.c tests/test_detect.c
                    tests/test_hash.c tests/test_der.c tests/test_pubkey.c
                    tests/test_x509.c tests/test_authenticode.c
-                   tests/test_catalog.c)
+                   tests/test_catalog.c tests/test_trust.c)
     target_link_libraries(wgt_tests PRIVATE wgt_crypto_soft) # brings wgt_core
     wgt_warnings(wgt_tests)
     add_test(NAME unit COMMAND wgt_tests)

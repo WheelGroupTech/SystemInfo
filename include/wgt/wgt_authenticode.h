@@ -16,7 +16,9 @@
  * Trust is the caller's: with a wgt_trust_store, each chain is also
  * checked for ending at a certificate the caller trusts (an anchor is
  * looked for before the certificates carried, so a trusted root wins over
- * a cross-certificate for it). Revocation is not checked.
+ * a cross-certificate for it), against the store's restrictions on that
+ * anchor, and for certificates the store distrusts. Revocation is not
+ * checked.
  */
 #ifndef WGT_AUTHENTICODE_H
 #define WGT_AUTHENTICODE_H
@@ -50,6 +52,9 @@ WGT_BEGIN_DECLS
 #define WGT_AC_DIGEST_OK    0x01u /* the image hash equals the hash in the signature */
 #define WGT_AC_CONTENT_OK   0x02u /* the signer's messageDigest matches the signed content */
 #define WGT_AC_TIME_FROM_TS 0x04u /* validity was judged at the timestamp's time, not "now" */
+#define WGT_AC_LIFETIME     0x08u /* the signer's certificate has the lifetime-signing
+                                     usage, so validity was judged at "now" even with a
+                                     verified timestamp, as Windows does */
 
 /* wgt_ac_signer.flags */
 #define WGT_AC_S_SIG_OK        0x01u /* the certificate's key verifies the signature */
@@ -69,7 +74,17 @@ WGT_BEGIN_DECLS
 #define WGT_AC_S_TRUSTED       0x40u /* the chain ends at a trust anchor: one that
                                         verifies a certificate in the chain (it is
                                         then counted in chain_len), or a self-issued
-                                        certificate in the chain that is an anchor */
+                                        certificate in the chain that is an anchor;
+                                        and nothing in wgt_ac_signer.distrust */
+
+/* wgt_ac_signer.distrust: why a chain is not trusted although it may reach an anchor */
+#define WGT_AC_D_DISALLOWED 0x01u /* a certificate in the chain is distrusted */
+#define WGT_AC_D_PURPOSE    0x02u /* the anchor is not trusted for the signature's purpose:
+                                     code signing (CTL signing for Microsoft's lists) */
+#define WGT_AC_D_DISABLED   0x04u /* the anchor was disabled (for this purpose) at or before
+                                     the signature's time */
+#define WGT_AC_D_NOT_BEFORE 0x08u /* the signer's certificate was issued after the anchor
+                                     stopped being trusted for new certificates */
 
 /* wgt_ac_timestamp.kind */
 #define WGT_AC_TS_NONE    0u
@@ -99,7 +114,9 @@ typedef struct wgt_ac_signer {
     wgt_status chain_status; /* WGT_AC_S_CHAIN_OK */
     wgt_status time_status;  /* WGT_AC_S_VALID */
     wgt_status trust_status; /* WGT_AC_S_TRUSTED; WGT_E_NOT_FOUND when no anchor is
-                                reached, WGT_E_UNSUPPORTED without a trust store */
+                                reached, WGT_E_DISTRUSTED when distrust is not 0,
+                                WGT_E_UNSUPPORTED without a trust store */
+    uint32_t distrust;       /* WGT_AC_D_* */
     wgt_key_type key;        /* the certificate's key type */
     uint32_t key_bits;       /* its RSA modulus or EC field size */
     uint32_t chain_len;      /* certificates from this one up, each verified by the next */
@@ -184,7 +201,8 @@ typedef struct wgt_ac_params {
     const wgt_pubkey_provider *pubkey; /* NULL: signers, chains, and timestamps are not
                                           verified (their statuses stay WGT_E_UNSUPPORTED) */
     bool have_now;                     /* false: validity is judged only at verified
-                                          timestamp times */
+                                          timestamp times (never for a lifetime-signing
+                                          certificate) */
     int64_t now; /* current time, seconds since 1970 UTC, for signatures without a
                     verified timestamp */
     const wgt_trust_store *trust; /* NULL: trust is not checked. Otherwise a
@@ -202,6 +220,13 @@ typedef struct wgt_ac_params {
     wgt_hash_alg image_algs[WGT_AC_MAX_IMAGE_ALGS];
 
     const wgt_ac_link_cache *links; /* NULL: every certificate link is verified */
+
+    /*
+     * NULL, or more certificates to build chains from when a signature
+     * does not carry an issuer (Windows' CA store, say). Only find_fn is
+     * used; they are not trusted for being here.
+     */
+    const wgt_trust_store *intermediates;
 } wgt_ac_params;
 
 /*

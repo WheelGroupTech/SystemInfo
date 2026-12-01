@@ -31,6 +31,9 @@ WGT_BEGIN_DECLS
 #define WGT_X509_F_SELF_ISSUED    0x0080u /* subject and issuer are the same bytes */
 #define WGT_X509_F_UNKNOWN_CRIT   0x0100u /* a critical extension not decoded here */
 #define WGT_X509_F_EKU_TIME_STAMP 0x0200u /* extendedKeyUsage lists id-kp-timeStamping */
+#define WGT_X509_F_EKU_LIFETIME   0x0400u /* extendedKeyUsage lists Microsoft's lifetime
+                                             signing (1.3.6.1.4.1.311.10.3.13): signatures
+                                             expire with the certificate, timestamp or not */
 
 typedef struct wgt_x509 {
     wgt_span whole;        /* the Certificate */

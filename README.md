@@ -5,9 +5,10 @@ and Solaris. The first tool, `wgtscan`, finds every executable file on a
 system and identifies its format. Signature verification is under way:
 `wgtscan -s` checks the Authenticode signatures of PE files, embedded or in
 a Windows catalog: the image hash, the signer's RSA or ECDSA signature, the
-certificate chain up to a trusted root, the timestamp, validity periods,
-and nested signatures (see [Signatures](#signatures)). Mach-O code
-signatures and ELF signature schemes come next.
+certificate chain up to a trusted root, the restrictions Microsoft's root
+program places on that root, distrusted certificates, the timestamp,
+validity periods, and nested signatures (see [Signatures](#signatures)).
+Mach-O code signatures and ELF signature schemes come next.
 
 All analysis code is portable C11 in one common core that compiles unchanged
 in user space and in kernel space.
@@ -28,10 +29,11 @@ include/wgt/              Core public headers
   wgt_der.h               Strict, non-recursive DER reader
   wgt_pubkey.h            Public keys and the signature verifier contract
   wgt_x509.h              X.509 certificates
-  wgt_trust.h             Trust anchors (caller-supplied trusted certificates)
+  wgt_trust.h             Trust anchors, their restrictions, and distrusted certificates
   wgt_pe.h                PE image layout (checksum, certificate table, sections)
   wgt_authenticode.h      Embedded Authenticode signature checks
   wgt_catalog.h           Windows catalog files (.cat)
+  wgt_ctl.h               Certificate trust lists (catalogs, authroot.stl, disallowedcert.stl)
 core/                     Portable, OS-free, kernel-safe C (list in core/sources.cmake)
 crypto/                   Hash and signature providers (list in crypto/sources.cmake)
   soft/                   Portable MD5, SHA-1, SHA-2, RSA and ECDSA verification, same rules as core/
@@ -108,7 +110,7 @@ git remote add mac user@host:path/to/SystemInfo
 ## Running wgtscan
 
 ```sh
-wgtscan [-a] [-s [-T] [-t FILE]... [-C] [-c PATH]...] [-x] PATH...
+wgtscan [-a] [-s [-T] [-t FILE]... [-A FILE]... [-C] [-c PATH]...] [-x] PATH...
 ```
 
 Walks each path and prints one JSON object per line for every recognised
@@ -124,10 +126,22 @@ executable:
   `-s` checks the Authenticode signatures of PE files (see
   [Signatures](#signatures); this reads every PE file in full).
 - With `-s`, the certificates in the Windows Root and AuthRoot stores are
-  trusted. `-t FILE` also trusts the certificates in a PEM or DER file
-  (repeatable), and `-T` leaves the system's out. There is no system store
-  for Authenticode roots on other systems, so there they come from `-t`
+  trusted, with the restrictions their store properties hold (see
+  [Root program restrictions](#root-program-restrictions)); the CA store's
+  certificates complete chains that leave an intermediate out; and the
+  Disallowed store and Windows Update's disallowed-certificate list are
+  distrusted. `-t FILE` also trusts the certificates in a PEM or DER file
+  (repeatable), and `-T` leaves the system's stores out. There are no such
+  stores for Authenticode on other systems, so there roots come from `-t`
   only.
+- `-A FILE` applies one of Microsoft's lists (repeatable): `authroot.stl`
+  gives the trusted roots it names its restrictions, and
+  `disallowedcert.stl` names certificates never to trust. Its signature is
+  checked and reported, but the list is applied either way. Both are
+  published by Windows Update (`authrootstl.cab` and
+  `disallowedcertstl.cab`), and a Windows system keeps the current ones in
+  the registry under
+  `HKLM\SOFTWARE\Microsoft\SystemCertificates\AuthRoot\AutoUpdate`.
 - With `-s`, the catalogs under `System32\CatRoot` are read first (on one
   Windows 11 machine, 4,817 catalogs and 338 MB: about 10 seconds in a
   release build), and each one's signature is checked once. `-c PATH` also
@@ -188,20 +202,28 @@ in `nested_sigs`, with the same fields:
 - `chain_ok`: starting at the signer certificate, each certificate is
   signed by the next one (matched by name and key identifier), until a
   trusted certificate, a self-signed one (`"root_included":true`), or one
-  whose issuer is neither trusted nor carried. At each step a trusted
-  issuer is preferred to one carried in the signature. `chain` counts the
+  whose issuer is neither trusted nor carried nor in the CA store. At each
+  step a trusted issuer is preferred to one carried in the signature, and a
+  carried one to one from the CA store. `chain` counts the
   certificates verified that way, including a trusted root that was not
   carried; `certs` counts those carried. `root` names where the chain
   ends: the trusted certificate, the self-signed one, or the issuer of the
   last certificate.
-- `trusted`: the chain ends at a trusted certificate (left out when
+- `trusted`: the chain ends at a trusted certificate, whose restrictions
+  allow this signature, and nothing in it is distrusted (left out when
   nothing is trusted, as with `-T` and no `-t`). Any certificate may be
-  trusted, not only a root. Only its name and key are used: the purposes
-  that Windows can restrict a root to are not applied.
+  trusted, not only a root; its name, key, and restrictions are used, not
+  its extensions. When `trusted` is false for a chain that reaches a
+  trusted certificate, `distrust` says why: `purpose` (the root is not
+  trusted for code signing), `disabled` or `not_before` (see
+  [Root program restrictions](#root-program-restrictions)), or
+  `disallowed` (a certificate in the chain is distrusted).
 - `valid`: every certificate in the chain was within its validity period
   at `valid_at`: the time of the timestamp when it verifies, else the time
   of the scan (`now`). This is how Windows judges it: a timestamped
-  signature stays valid after its certificates expire. When it is false,
+  signature stays valid after its certificates expire, unless the signer's
+  certificate has the lifetime-signing usage (`"lifetime_signing":true`),
+  which makes its signatures expire with it. When it is false,
   `expired_cert` names the lowest certificate in the chain that was outside
   its validity period. Without trusted roots that is often a
   cross-certificate, such as one issued by Microsoft Code Verification
@@ -242,14 +264,68 @@ in `nested_sigs`, with the same fields:
 - Old files signed with MD5 are checked like any other (`"digest_alg":"md5"`),
   but MD5 collisions are practical, so a match there is weak evidence.
 
-**What this does not check yet:** revocation and the Windows Disallowed
-store, the purposes a root is restricted to in the Windows store, RSA-PSS
-signers, and the lifetime-signing usage (with which Windows
-ignores the timestamp). Only the certificates carried in the signature
-are used between the signer and a trusted root: Windows also looks in its
-intermediate (CA) store and downloads missing ones from the address in the
-certificate. It also downloads roots from its root program when it first
-needs them, so a root it would trust may not be in the stores yet.
+**What this does not check yet:** revocation (CRLs and OCSP), RSA-PSS
+signers, and the purposes in the extended key usage of intermediate
+certificates. Windows downloads intermediates missing from the signature
+and its CA store from the address in the certificate, and roots from its
+root program when it first needs them, so a chain Windows would complete
+or trust may end early here. When a root's restrictions rule out the path
+found, the other paths through the carried certificates are tried, but
+Windows may find more.
+
+### Root program restrictions
+
+Microsoft's root program restricts many of the roots Windows trusts, and
+Windows keeps the restrictions as properties of each root in its store
+(for AuthRoot, copies of those in Microsoft's `authroot.stl`). With `-s`
+they are read from the store; `-A authroot.stl` applies the list itself,
+on any system. Microsoft does not document how Windows applies them, so
+the rules here were worked out against Windows 11, by finding signatures on
+one machine whose roots carry each kind of restriction:
+
+- **Purposes.** A root restricted to purposes that leave out code signing
+  is not trusted for a signer. A timestamp's chain is not judged for any
+  purpose: 235 files on that machine are timestamped by authorities that
+  chain to Certum Trusted Network CA 2, which is not enabled for time
+  stamping, and Windows accepts all of them although every one of their
+  signing certificates has expired, so the timestamp is what keeps them
+  valid.
+- **Disable date.** Signatures made at or after it (the timestamp's time,
+  or the time of the scan without one) are not trusted; signatures
+  timestamped before it still are. With a purpose list, only those
+  purposes are disabled. A timestamp's chain is affected only by a disable
+  for every purpose.
+- **Not-before date.** Certificates issued at or after it are not trusted,
+  for the purposes listed or for all. The end certificate is the one
+  judged: VeriSign Class 3 Public Primary Certification Authority - G5
+  stopped being trusted for code signing in certificates issued from
+  2021-02-01, and Windows still accepts signatures from certificates issued
+  before that, even ones timestamped in 2022.
+- **Roots Windows installs itself.** The Root store's own copies of
+  Microsoft Root Authority and Microsoft Root Certificate Authority carry
+  none of the dates that `authroot.stl` gives them (disabled from 2018 and
+  2021), so Windows still trusts the 34,000 signatures on that machine that
+  chain to them, and so does this.
+
+Distrusted certificates are those in Windows' Disallowed store and in its
+disallowed-certificate list (96 entries on that machine), or in a
+`-A disallowedcert.stl`. The list names each certificate by its signature
+hash: its signed part hashed with the algorithm of its signature, as
+Windows' `CERT_SIGNATURE_HASH_PROP_ID` property is (it matches that
+property on 239 of the 241 certificates stored on that machine; the other
+2 are signed with MD2).
+
+A full scan of that machine with these rules (165,441 signed PE files, 182
+trusted roots, 167 of them with restrictions, 142 certificates in the CA
+store, and 96 listed as distrusted) found no signature that a restriction
+or a distrusted certificate rules out, nested and timestamp signatures
+included, which matches Windows: the restricted roots that signers there
+chain to are trusted for code signing at the times they signed. Compared
+with the scan before restrictions, no file lost trust, and 28 gained it
+through an intermediate from the CA store (`Get-AuthenticodeSignature`
+reports all 28 as `Valid`). 5 signers have the lifetime-signing usage;
+their certificates have expired, so they are not `valid`, and none is
+trusted either (they chain to Microsoft's development root).
 
 The image hash covers the file up to the certificate table, leaving out the
 PE checksum and the certificate directory entry. This is the linear method
@@ -287,7 +363,8 @@ do not:
   end in Microsoft's test and partner roots, a vendor's test root, or other
   roots not in the stores.
 - 19 lack an intermediate that the signature does not carry, which Windows
-  found in its CA store or downloaded.
+  found in its CA store or downloaded. Using the CA store now completes
+  these chains (see [Root program restrictions](#root-program-restrictions)).
 
 166,051 of the signed files have a timestamp that verifies (1,093 of them
 `bare_digest`, 2 from an ECDSA P-256 authority), and 67 have none. All

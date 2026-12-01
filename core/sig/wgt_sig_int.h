@@ -24,14 +24,20 @@ wgt_status wgt_sig_digest_alg(wgt_span *in, wgt_hash_alg *alg);
  */
 wgt_status wgt_sig_content(wgt_span ci, const uint8_t *type, size_t type_len, wgt_span *content);
 
+/* True when a and p are fit to check signatures with: a hash provider, and
+ * stores that can look certificates up. */
+bool wgt_sig_params_ok(const wgt_alloc *a, const wgt_ac_params *p);
+
 /*
  * Checks the SignedData ci as wgt_authenticode_check checks one signature,
  * leaving out the image hash: the messageDigest, the signer, its chain,
- * its timestamp, validity, and trust. out is cleared first. Returns
- * out->status.
+ * its timestamp, validity, and trust. The signer's chain is judged for
+ * purpose (extended key usage OID contents octets) against the trust
+ * store's restrictions. out is cleared first. Returns out->status.
  */
 wgt_status wgt_sig_check(const wgt_alloc *a, const wgt_ac_params *p, wgt_span ci,
-                         const uint8_t *type, size_t type_len, wgt_ac_sig *out);
+                         const uint8_t *type, size_t type_len, const uint8_t *purpose,
+                         size_t purpose_len, wgt_ac_sig *out);
 
 WGT_END_DECLS
 

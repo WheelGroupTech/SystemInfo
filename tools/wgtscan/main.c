@@ -2,7 +2,7 @@
 /*
  * wgtscan - find executable files and report their formats as JSON lines.
  *
- *   wgtscan [-a] [-s [-T] [-t FILE]... [-C] [-c PATH]...] [-x] PATH...
+ *   wgtscan [-a] [-s [-T] [-t FILE]... [-A FILE]... [-C] [-c PATH]...] [-x] PATH...
  */
 #if defined(_WIN32)
 #  ifndef WIN32_LEAN_AND_MEAN
@@ -17,6 +17,7 @@
 #include <time.h>
 
 #include "wgt/wgt_authenticode.h"
+#include "wgt/wgt_ctl.h"
 #include "wgt/wgt_detect.h"
 #include "wgt/wgt_pal.h"
 #include "wgt/wgt_pe.h"
@@ -24,6 +25,7 @@
 #include "wgt/wgt_soft_pubkey.h"
 #include "wgt/wgt_text.h"
 #include "catalogs.h"
+#include "distrust.h"
 #include "links.h"
 #include "roots.h"
 #include "walk.h"
@@ -36,6 +38,7 @@ typedef struct scan {
     uint64_t signer_ok, signer_bad, signer_unchecked, chain_ok, valid, expired;
     uint64_t ts_ok, ts_bad, ts_none, nested_checked, nested_ok, trusted, untrusted;
     uint64_t cat_listed, cat_listed_unsigned, cat_ok, unsigned_unlisted, image_errors;
+    uint64_t distrusted, d_disallowed, d_purpose, d_disabled, d_not_before, lifetime;
     const wgt_trust_store *trust; /* NULL: trust is not checked */
     wgt_ac_params params;         /* for embedded signatures and catalogs alike */
     catalogs cats;
@@ -191,6 +194,26 @@ static void print_time(FILE *o, const char *key, int64_t t)
             (long long)(secs / 60 % 60), (long long)(secs % 60));
 }
 
+/* Why a chain is not trusted, as "distrust":[...]. */
+static void print_distrust(FILE *o, uint32_t d)
+{
+    static const struct { uint32_t bit; const char *name; } k[] = {
+        { WGT_AC_D_DISALLOWED, "disallowed" }, { WGT_AC_D_PURPOSE, "purpose" },
+        { WGT_AC_D_DISABLED, "disabled" },     { WGT_AC_D_NOT_BEFORE, "not_before" },
+    };
+    size_t i;
+    bool first = true;
+
+    fputs(",\"distrust\":[", o);
+    for (i = 0; i < WGT_ARRAY_COUNT(k); i++) {
+        if (d & k[i].bit) {
+            fprintf(o, "%s\"%s\"", first ? "" : ",", k[i].name);
+            first = false;
+        }
+    }
+    fputc(']', o);
+}
+
 /* A signer or time-stamping authority, its chain, and its validity. */
 static void print_signer(FILE *o, const wgt_ac_signer *r, const char *eku, const uint32_t *certs)
 {
@@ -210,8 +233,11 @@ static void print_signer(FILE *o, const wgt_ac_signer *r, const char *eku, const
         fprintf(o, ",\"certs\":%lu", (unsigned long)*certs);
     print_name(o, "root", r->root_name, r->root_name_len);
     print_bool(o, "root_included", (r->flags & WGT_AC_S_ROOT_INCLUDED) != 0);
-    if (r->trust_status == WGT_OK || r->trust_status == WGT_E_NOT_FOUND)
+    if (r->trust_status == WGT_OK || r->trust_status == WGT_E_NOT_FOUND ||
+        r->trust_status == WGT_E_DISTRUSTED)
         print_bool(o, "trusted", r->trust_status == WGT_OK);
+    if (r->distrust != 0)
+        print_distrust(o, r->distrust);
     print_verdict(o, "valid", r->time_status, WGT_E_EXPIRED);
     if (r->time_status == WGT_E_EXPIRED)
         print_name(o, "expired_cert", r->expired_name, r->expired_name_len);
@@ -241,6 +267,8 @@ static void print_sig_signer(FILE *o, const wgt_ac_sig *g)
     if (g->signer.time_status == WGT_OK || g->signer.time_status == WGT_E_EXPIRED)
         fprintf(o, ",\"valid_at\":\"%s\"",
                 (g->flags & WGT_AC_TIME_FROM_TS) ? "timestamp" : "now");
+    if (g->flags & WGT_AC_LIFETIME)
+        print_bool(o, "lifetime_signing", true);
     if (g->ts.kind != WGT_AC_TS_NONE)
         print_timestamp(o, &g->ts);
     if (g->signers > 1)
@@ -367,6 +395,19 @@ static void count_primary(scan *s, const wgt_ac_sig *g)
         s->trusted++;
     else if (s->trust != NULL)
         s->untrusted++;
+    if (g->signer.trust_status == WGT_E_DISTRUSTED) {
+        s->distrusted++;
+        if (g->signer.distrust & WGT_AC_D_DISALLOWED)
+            s->d_disallowed++;
+        if (g->signer.distrust & WGT_AC_D_PURPOSE)
+            s->d_purpose++;
+        if (g->signer.distrust & WGT_AC_D_DISABLED)
+            s->d_disabled++;
+        if (g->signer.distrust & WGT_AC_D_NOT_BEFORE)
+            s->d_not_before++;
+    }
+    if (g->flags & WGT_AC_LIFETIME)
+        s->lifetime++;
     if (g->signer.time_status == WGT_OK)
         s->valid++;
     else if (g->signer.time_status == WGT_E_EXPIRED)
@@ -529,14 +570,20 @@ static void on_entry(void *ctx, const char *path, const walk_entry *e)
 
 static void usage(void)
 {
-    fputs("usage: wgtscan [-a] [-s [-T] [-t FILE]... [-C] [-c PATH]...] [-x] PATH...\n"
+    fputs("usage: wgtscan [-a] [-s [-T] [-t FILE]... [-A FILE]... [-C] [-c PATH]...] [-x] "
+          "PATH...\n"
           "  Walks each PATH and prints one JSON object per executable file.\n"
           "  -a       also report files whose format is not recognised\n"
           "  -s       check Authenticode signatures of PE files, embedded and in the\n"
           "           system's catalogs (reads whole files), trusting the system's\n"
-          "           root certificates (Windows)\n"
+          "           root certificates with their restrictions, completing chains\n"
+          "           from its intermediate certificates, and distrusting what it\n"
+          "           distrusts (Windows)\n"
           "  -t FILE  also trust the certificates in FILE (PEM or DER)\n"
-          "  -T       do not trust the system's root certificates\n"
+          "  -T       do not use the system's certificate stores\n"
+          "  -A FILE  apply a Windows root program list: authroot.stl restricts the\n"
+          "           trusted roots it names; disallowedcert.stl names certificates\n"
+          "           never to trust\n"
           "  -c PATH  also use the catalog PATH, or the *.cat files under it\n"
           "  -C       do not use the system's catalogs\n"
           "  -x       stay on the filesystem of each PATH (Unix)\n",
@@ -546,7 +593,7 @@ static void usage(void)
 /* True for the options that take an argument. */
 static bool takes_arg(const char *opt)
 {
-    return strcmp(opt, "-t") == 0 || strcmp(opt, "-c") == 0;
+    return strcmp(opt, "-t") == 0 || strcmp(opt, "-c") == 0 || strcmp(opt, "-A") == 0;
 }
 
 /*
@@ -624,22 +671,142 @@ static bool load_roots(roots *rt, bool no_system, int argc, char **argv)
     }
     (void)roots_store(rt);
     if (rt->count != 0)
-        fprintf(stderr, "wgtscan: trusting %llu certificates (%llu unusable)\n",
-                (unsigned long long)total, (unsigned long long)rt->bad);
+        fprintf(stderr,
+                "wgtscan: trusting %llu certificates (%llu unusable), %llu with restrictions\n",
+                (unsigned long long)total, (unsigned long long)rt->bad,
+                (unsigned long long)roots_restricted(rt));
+    return true;
+}
+
+/* Reads a whole file of at most 64 MiB into a malloc'd buffer. */
+static wgt_status read_whole(const char *path, uint8_t **out, size_t *len)
+{
+    wgt_file *f;
+    wgt_status st;
+    uint64_t size;
+
+    st = wgt_file_open(path, &f);
+    if (WGT_FAILED(st))
+        return st;
+    size = wgt_file_reader(f)->size;
+    if (size > 64u * 1024u * 1024u) {
+        wgt_file_close(f);
+        return WGT_E_UNSUPPORTED;
+    }
+    *len = (size_t)size;
+    *out = (uint8_t *)malloc(*len ? *len : 1);
+    if (*out == NULL) {
+        wgt_file_close(f);
+        return WGT_E_NO_MEMORY;
+    }
+    st = wgt_reader_read_exact(wgt_file_reader(f), 0, *out, *len);
+    wgt_file_close(f);
+    if (WGT_FAILED(st))
+        free(*out);
+    return st;
+}
+
+/* Prints whether a list's signature checks out, as cat_verified judges. */
+static void print_list_sig(const scan *s, const char *path, wgt_span der)
+{
+    static wgt_ac_sig g;
+    const uint32_t f = WGT_AC_S_SIG_OK | WGT_AC_S_CHAIN_OK | WGT_AC_S_VALID |
+                       (s->trust != NULL ? WGT_AC_S_TRUSTED : 0u);
+    bool ok;
+
+    (void)wgt_ctl_verify(der, wgt_pal_heap(), &s->params, &g);
+    ok = WGT_SUCCEEDED(g.status) && (g.flags & WGT_AC_CONTENT_OK) && (g.signer.flags & f) == f;
+    fprintf(stderr, "wgtscan: %s: signature %s", path, ok ? "verified" : "NOT verified");
+    if (g.signer.name_len != 0)
+        fprintf(stderr, " (%.*s)", (int)g.signer.name_len, g.signer.name);
+    fputc('\n', stderr);
+}
+
+/*
+ * Loads what else decides trust: the system's intermediate and distrusted
+ * certificates unless no_system, then each -A FILE. Returns false after
+ * reporting a file that fails.
+ */
+static bool load_trust(scan *s, roots *rt, roots *ca, distrust *d, bool no_system, int argc,
+                       char **argv)
+{
+    const wgt_trust_store *inner = rt->count != 0 && rt->subjects != NULL ? &rt->list.store : NULL;
+    size_t added = 0, certs = 0, listed = 0;
+    uint8_t *der;
+    size_t len, before;
+    wgt_ctl ctl = { 0 };
+    wgt_status st;
+    int i;
+
+    if (!no_system) {
+        st = roots_load_system_ca(ca, &added);
+        if (WGT_FAILED(st) && st != WGT_E_UNSUPPORTED)
+            fprintf(stderr, "wgtscan: system intermediate certificates: %s\n",
+                    wgt_status_name(st));
+        s->params.intermediates = roots_store(ca);
+        if (ca->count != 0)
+            fprintf(stderr, "wgtscan: %llu intermediate certificates\n",
+                    (unsigned long long)ca->count);
+        st = distrust_load_system(d, &certs, &listed);
+        if (WGT_FAILED(st) && st != WGT_E_UNSUPPORTED)
+            fprintf(stderr, "wgtscan: system distrusted certificates: %s\n",
+                    wgt_status_name(st));
+    }
+    s->trust = s->params.trust = distrust_store(d, inner);
+    for (i = 1; i + 1 < argc; i++) {
+        if (strcmp(argv[i], "-A") != 0)
+            continue;
+        st = read_whole(argv[++i], &der, &len);
+        if (WGT_SUCCEEDED(st)) {
+            st = wgt_ctl_parse(wgt_span_make(der, len), &ctl);
+            if (WGT_FAILED(st))
+                free(der);
+        }
+        if (WGT_SUCCEEDED(st)) {
+            print_list_sig(s, argv[i], wgt_span_make(der, len));
+            if (ctl.kind == WGT_CTL_ROOTS) {
+                st = roots_apply_ctl(rt, der, len, &added); /* takes der */
+                if (WGT_SUCCEEDED(st))
+                    fprintf(stderr, "wgtscan: %s: %llu roots listed, %llu of those trusted\n",
+                            argv[i], (unsigned long long)ctl.entries,
+                            (unsigned long long)added);
+            } else if (ctl.kind == WGT_CTL_DISALLOWED) {
+                before = d->listed;
+                st = distrust_add_ctl(d, der, len); /* takes der */
+                if (WGT_SUCCEEDED(st))
+                    fprintf(stderr, "wgtscan: %s: %llu certificates distrusted\n", argv[i],
+                            (unsigned long long)(d->listed - before));
+            } else {
+                free(der);
+                st = WGT_E_UNSUPPORTED;
+            }
+        }
+        if (WGT_FAILED(st)) {
+            fprintf(stderr, "wgtscan: %s: %s\n", argv[i], wgt_status_name(st));
+            return false;
+        }
+    }
+    s->trust = s->params.trust = distrust_store(d, inner);
+    if (d->ncerts != 0 || d->nlists != 0)
+        fprintf(stderr, "wgtscan: distrusting %llu certificates and %llu listed\n",
+                (unsigned long long)d->ncerts, (unsigned long long)d->listed);
     return true;
 }
 
 static int run(int argc, char **argv)
 {
     static scan s; /* holds the catalog index */
+    static distrust d;
     walk_opts opts;
-    roots rt;
+    roots rt, ca;
     int i, npaths = 0, rc;
     bool no_system = false, no_catalogs = false;
 
     memset(&s, 0, sizeof s);
     memset(&opts, 0, sizeof opts);
     memset(&rt, 0, sizeof rt);
+    memset(&ca, 0, sizeof ca);
+    memset(&d, 0, sizeof d);
     for (i = 1; i < argc; i++) {
         if (strcmp(argv[i], "-a") == 0)
             s.all = true;
@@ -666,17 +833,18 @@ static int run(int argc, char **argv)
             roots_free(&rt);
             return 2;
         }
-        s.trust = rt.count != 0 && rt.subjects != NULL ? &rt.list.store : NULL;
         s.params.hash = wgt_soft_hash_provider();
         s.params.pubkey = wgt_soft_pubkey_provider();
         s.params.have_now = true;
         s.params.now = (int64_t)time(NULL);
-        s.params.trust = s.trust;
         links_init(&s.links);
         s.params.links = &s.links.cache;
-        if (!load_catalogs(&s, no_catalogs, argc, argv)) {
+        if (!load_trust(&s, &rt, &ca, &d, no_system, argc, argv) ||
+            !load_catalogs(&s, no_catalogs, argc, argv)) {
             catalogs_free(&s.cats);
             links_free(&s.links);
+            distrust_free(&d);
+            roots_free(&ca);
             roots_free(&rt);
             return 2;
         }
@@ -698,6 +866,8 @@ static int run(int argc, char **argv)
         usage();
         catalogs_free(&s.cats);
         links_free(&s.links);
+        distrust_free(&d);
+        roots_free(&ca);
         roots_free(&rt);
         return 2;
     }
@@ -726,8 +896,17 @@ static int run(int argc, char **argv)
         fprintf(stderr, "wgtscan: nested signatures: %llu checked, %llu verified\n",
                 (unsigned long long)s.nested_checked, (unsigned long long)s.nested_ok);
         if (s.trust != NULL)
-            fprintf(stderr, "wgtscan: trust: %llu signers chain to a trusted root, %llu do not\n",
-                    (unsigned long long)s.trusted, (unsigned long long)s.untrusted);
+            fprintf(stderr,
+                    "wgtscan: trust: %llu signers chain to a trusted root, %llu do not; "
+                    "%llu distrusted (%llu disallowed, %llu purpose, %llu disabled, "
+                    "%llu not before)\n",
+                    (unsigned long long)s.trusted, (unsigned long long)s.untrusted,
+                    (unsigned long long)s.distrusted, (unsigned long long)s.d_disallowed,
+                    (unsigned long long)s.d_purpose, (unsigned long long)s.d_disabled,
+                    (unsigned long long)s.d_not_before);
+        if (s.lifetime != 0)
+            fprintf(stderr, "wgtscan: %llu signers with lifetime signing\n",
+                    (unsigned long long)s.lifetime);
         if (s.cats.count != 0)
             fprintf(stderr,
                     "wgtscan: catalogs: %llu files listed (%llu not otherwise signed), "
@@ -740,6 +919,8 @@ static int run(int argc, char **argv)
     rc = s.errors ? 1 : 0;
     catalogs_free(&s.cats);
     links_free(&s.links);
+    distrust_free(&d);
+    roots_free(&ca);
     roots_free(&rt);
     return rc;
 }

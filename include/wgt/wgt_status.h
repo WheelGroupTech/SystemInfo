@@ -28,6 +28,7 @@ typedef int32_t wgt_status;
 #define WGT_E_NOT_REGULAR        (-11) /* path is not a regular file */
 #define WGT_E_BAD_SIGNATURE      (-12) /* a well-formed signature does not verify */
 #define WGT_E_EXPIRED            (-13) /* outside a validity period (expired or not yet valid) */
+#define WGT_E_DISTRUSTED         (-14) /* explicitly distrusted, or not trusted for this use */
 
 #define WGT_SUCCEEDED(s) ((s) >= 0)
 #define WGT_FAILED(s)    ((s) < 0)
