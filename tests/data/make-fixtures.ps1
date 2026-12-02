@@ -217,7 +217,7 @@ $now = [DateTimeOffset]::UtcNow.Date
 $serial = 0
 function New-Cert($subject, $key, $issuerCert, $issuerKey, $hash, [switch] $Ca, [switch] $CodeSigning,
                   [switch] $TimeStamping, [string[]] $Ekus = @(), $NotBefore = $now.AddDays(-1),
-                  $NotAfter = $null, [switch] $Pss) {
+                  $NotAfter = $null, [switch] $Pss, [string[]] $Cdp = @()) {
     if ($key -is [RSA]) {
         $req = [CertificateRequest]::new($subject, $key, $hash, [RSASignaturePadding]::Pkcs1)
     } else {
@@ -240,6 +240,9 @@ function New-Cert($subject, $key, $issuerCert, $issuerKey, $hash, [switch] $Ca, 
     }
     $ski = [X509SubjectKeyIdentifierExtension]::new($req.PublicKey, $false)
     $req.CertificateExtensions.Add($ski)
+    if ($Cdp.Count -gt 0) {
+        $req.CertificateExtensions.Add([CertificateRevocationListBuilder]::BuildCrlDistributionPointExtension($Cdp, $false))
+    }
     if ($issuerCert) {
         $req.CertificateExtensions.Add([X509AuthorityKeyIdentifierExtension]::CreateFromCertificate($issuerCert, $true, $false))
         $script:serial++
@@ -694,6 +697,126 @@ $disallowedCtl = New-CtlInfo '1.3.6.1.4.1.311.10.3.30' "${prop}15" @(
     @{ Id = $interSigHash; Attrs = @() })
 $ctlDisallowed = New-SignedCtl $disallowedCtl $listSigner $listKey @($listSigner, $inter)
 
+# ---- Certificate revocation lists ------------------------------------------
+
+# A CRL (RFC 5280) from $issuer, signed with $key (SHA-256, PKCS#1 v1.5),
+# written by hand so that it can carry any extension. Each entry is
+# @{ Serial = cert or [byte[]]; Time; Reason (CRLReason or $null);
+# Issuer = $true for a certificateIssuer extension }. $Idp is $null or
+# @{ Names = URIs; OnlyCa; OnlyUser; Reasons }.
+function New-Crl($issuer, $key, $entries, [DateTimeOffset] $ThisUpdate, [DateTimeOffset] $NextUpdate,
+                 $Idp = $null, [switch] $Delta, [switch] $UnknownCrit) {
+    $ia5 = [System.Formats.Asn1.UniversalTagNumber]::IA5String
+    $c0 = [System.Formats.Asn1.Asn1Tag]::new([System.Formats.Asn1.TagClass]::ContextSpecific, 0, $true)
+    $p0 = [System.Formats.Asn1.Asn1Tag]::new([System.Formats.Asn1.TagClass]::ContextSpecific, 0, $false)
+    $p1 = [System.Formats.Asn1.Asn1Tag]::new([System.Formats.Asn1.TagClass]::ContextSpecific, 1, $false)
+    $p2 = [System.Formats.Asn1.Asn1Tag]::new([System.Formats.Asn1.TagClass]::ContextSpecific, 2, $false)
+    $p3 = [System.Formats.Asn1.Asn1Tag]::new([System.Formats.Asn1.TagClass]::ContextSpecific, 3, $false)
+    $p6 = [System.Formats.Asn1.Asn1Tag]::new([System.Formats.Asn1.TagClass]::ContextSpecific, 6, $false)
+    $w = New-Asn
+    [void]$w.PushSequence()
+    $w.WriteInteger(1)
+    [void]$w.PushSequence(); $w.WriteObjectIdentifier('1.2.840.113549.1.1.11'); $w.WriteNull(); $w.PopSequence()
+    $w.WriteEncodedValue($issuer.SubjectName.RawData)
+    $w.WriteUtcTime($ThisUpdate)
+    $w.WriteUtcTime($NextUpdate)
+    if ($entries.Count -gt 0) {
+        [void]$w.PushSequence()
+        foreach ($e in $entries) {
+            [byte[]]$sn = if ($e.Serial -is [byte[]]) { $e.Serial } else { [Convert]::FromHexString($e.Serial.SerialNumber) }
+            [void]$w.PushSequence()
+            $w.WriteInteger([Numerics.BigInteger]::new($sn, $false, $true))
+            $w.WriteUtcTime($e.Time)
+            if ($null -ne $e.Reason -or $e.Issuer) {
+                [void]$w.PushSequence()
+                if ($null -ne $e.Reason) {
+                    [void]$w.PushSequence(); $w.WriteObjectIdentifier('2.5.29.21')
+                    $w.WriteOctetString([byte[]](0x0A, 0x01, [byte]$e.Reason)); $w.PopSequence()
+                }
+                if ($e.Issuer) {
+                    [void]$w.PushSequence(); $w.WriteObjectIdentifier('2.5.29.29'); $w.WriteBoolean($true)
+                    $g = New-Asn; [void]$g.PushSequence(); $g.WriteCharacterString($ia5, 'http://ca.test/', $p6); $g.PopSequence()
+                    $w.WriteOctetString($g.Encode()); $w.PopSequence()
+                }
+                $w.PopSequence()
+            }
+            $w.PopSequence()
+        }
+        $w.PopSequence()
+    }
+    [void]$w.PushSequence($c0)
+    [void]$w.PushSequence()
+    $ski = [X509SubjectKeyIdentifierExtension]::new()
+    $ski.CopyFrom(($issuer.Extensions | Where-Object { $_.Oid.Value -eq '2.5.29.14' }))
+    [void]$w.PushSequence(); $w.WriteObjectIdentifier('2.5.29.35')
+    $a = New-Asn; [void]$a.PushSequence(); $a.WriteOctetString([Convert]::FromHexString($ski.SubjectKeyIdentifier), $p0); $a.PopSequence()
+    $w.WriteOctetString($a.Encode()); $w.PopSequence()
+    [void]$w.PushSequence(); $w.WriteObjectIdentifier('2.5.29.20')
+    $n = New-Asn; $n.WriteInteger(7); $w.WriteOctetString($n.Encode()); $w.PopSequence()
+    if ($Delta) {
+        [void]$w.PushSequence(); $w.WriteObjectIdentifier('2.5.29.27'); $w.WriteBoolean($true)
+        $n = New-Asn; $n.WriteInteger(6); $w.WriteOctetString($n.Encode()); $w.PopSequence()
+    }
+    if ($Idp) {
+        [void]$w.PushSequence(); $w.WriteObjectIdentifier('2.5.29.28'); $w.WriteBoolean($true)
+        $i = New-Asn; [void]$i.PushSequence()
+        if ($Idp.Names) {
+            [void]$i.PushSequence($c0); [void]$i.PushSequence($c0)
+            foreach ($u in $Idp.Names) { $i.WriteCharacterString($ia5, $u, $p6) }
+            $i.PopSequence($c0); $i.PopSequence($c0)
+        }
+        if ($Idp.OnlyUser) { $i.WriteBoolean($true, $p1) }
+        if ($Idp.OnlyCa) { $i.WriteBoolean($true, $p2) }
+        if ($Idp.Reasons) { $i.WriteBitString([byte[]](0x40), 6, $p3) }
+        $i.PopSequence(); $w.WriteOctetString($i.Encode()); $w.PopSequence()
+    }
+    if ($UnknownCrit) {
+        [void]$w.PushSequence(); $w.WriteObjectIdentifier('1.3.6.1.4.1.55555.1'); $w.WriteBoolean($true)
+        $w.WriteOctetString([byte[]](0x05, 0x00)); $w.PopSequence()
+    }
+    $w.PopSequence()
+    $w.PopSequence($c0)
+    $w.PopSequence()
+    $tbsDer = $w.Encode()
+    $sig = $key.SignData($tbsDer, [HashAlgorithmName]::SHA256, [RSASignaturePadding]::Pkcs1)
+    $o = New-Asn
+    [void]$o.PushSequence()
+    $o.WriteEncodedValue($tbsDer)
+    [void]$o.PushSequence(); $o.WriteObjectIdentifier('1.2.840.113549.1.1.11'); $o.WriteNull(); $o.PopSequence()
+    $o.WriteBitString($sig)
+    $o.PopSequence()
+    return , $o.Encode()
+}
+
+# The leaf rsa_chain and ts_nested are signed by, revoked an hour before
+# their timestamp (FX_TS_TIME) or a day after it, and the TSA revoked (on
+# hold) before it; CRLs that list nothing; and CRLs that list the leaf but
+# do not cover it, or that its issuer did not sign.
+$revBefore = $tsTime.AddMinutes(-30)
+$revLater = $tsTime.AddDays(1)
+$crlThis = $tsTime.AddDays(2)
+$crlNext = $tsTime.AddDays(9)
+$otherSerial = [byte[]](0x00, 0x9F, 0x01)
+$crlLeafLater = New-Crl $inter $interKey @(@{ Serial = $otherSerial; Time = $revBefore },
+    @{ Serial = $leaf; Time = $revLater; Reason = 1 }) $crlThis $crlNext
+$crlLeafBefore = New-Crl $inter $interKey @(@{ Serial = $leaf; Time = $revBefore }) $crlThis $crlNext
+$crlInterEmpty = New-Crl $inter $interKey @() $crlThis $crlNext
+$crlRoot = New-Crl $root $rootKey @() $crlThis.AddDays(-1) $crlNext
+$crlRootTsa = New-Crl $root $rootKey @(@{ Serial = $tsa; Time = $revBefore; Reason = 6 }) $crlThis $crlNext
+$crlBadSig = [byte[]]$crlLeafBefore.Clone(); $crlBadSig[$crlBadSig.Length - 1] = $crlBadSig[$crlBadSig.Length - 1] -bxor 0x01
+$crlDelta = New-Crl $inter $interKey @(@{ Serial = $leaf; Time = $revBefore }) $crlThis $crlNext -Delta
+$crlUnknownCrit = New-Crl $inter $interKey @(@{ Serial = $leaf; Time = $revBefore }) $crlThis $crlNext -UnknownCrit
+$crlIdpCa = New-Crl $inter $interKey @(@{ Serial = $leaf; Time = $revBefore }) $crlThis $crlNext -Idp @{ OnlyCa = $true }
+$crlIdpUser = New-Crl $inter $interKey @(@{ Serial = $leaf; Time = $revBefore }) $crlThis $crlNext -Idp @{ OnlyUser = $true }
+$crlIdpReasons = New-Crl $inter $interKey @(@{ Serial = $leaf; Time = $revBefore }) $crlThis $crlNext -Idp @{ Reasons = $true }
+$crlIdpNames = New-Crl $inter $interKey @(@{ Serial = $leaf; Time = $revBefore }) $crlThis $crlNext -Idp @{ Names = @('http://crl.test/a.crl', 'http://crl.test/inter.crl') }
+$crlEntryIssuer = New-Crl $inter $interKey @(@{ Serial = $otherSerial; Time = $revBefore; Issuer = $true },
+    @{ Serial = $leaf; Time = $revBefore }) $crlThis $crlNext
+$crlOtherKey = New-Crl $inter $leafKey @(@{ Serial = $leaf; Time = $revBefore }) $crlThis $crlNext
+# A leaf whose certificate names a CRL distribution point that $crlIdpNames covers.
+$cdpKey = [RSA]::Create(2048)
+$cdpLeaf = New-Cert 'CN=SystemInfo Test CDP Signer, O=SystemInfo Tests' $cdpKey $inter $interKey ([HashAlgorithmName]::SHA256) -CodeSigning -Cdp @('http://crl.test/inter.crl')
+
 # ---- Catalogs --------------------------------------------------------------
 
 # An unsigned image whose size is not a multiple of 8, so that its catalog
@@ -813,6 +936,41 @@ Emit '/* Windows'' own signature hash (property 15) and public key MD5 (25) of'
 Emit '   k_cert_inter. */'
 Emit-Bytes 'k_cert_inter_sig_hash' $interSigHash
 Emit-Bytes 'k_cert_inter_key_md5' $interKeyMd5
+Emit ''
+Emit '/* CRLs (thisUpdate FX_CRL_THIS, nextUpdate FX_CRL_NEXT, except k_crl_root,'
+Emit '   a day older) from k_cert_inter unless named for the root. leaf_later lists'
+Emit '   an unrelated serial at FX_REV_BEFORE, then k_cert_leaf at FX_REV_LATER'
+Emit '   (key compromise); leaf_before lists k_cert_leaf at FX_REV_BEFORE (no'
+Emit '   reason); root_tsa lists k_cert_tsa at FX_REV_BEFORE (certificate hold);'
+Emit '   inter_empty and root list nothing. The rest list k_cert_leaf at'
+Emit '   FX_REV_BEFORE but cannot be used for it: bad_sig (one bit of the'
+Emit '   signature flipped), delta (a delta CRL), unknown_crit (a critical'
+Emit '   extension), idp_ca (only CA certificates), idp_user (only end'
+Emit '   certificates, so it does cover k_cert_leaf), idp_reasons (some reasons),'
+Emit '   idp_names (points http://crl.test/a.crl and http://crl.test/inter.crl,'
+Emit '   which k_cert_cdp_leaf names), entry_issuer (an indirect entry before'
+Emit '   it), other_key (signed by another key under the intermediate''s name). */'
+Emit "#define FX_CRL_THIS $($crlThis.ToUnixTimeSeconds())LL"
+Emit "#define FX_CRL_NEXT $($crlNext.ToUnixTimeSeconds())LL"
+Emit "#define FX_REV_BEFORE $($revBefore.ToUnixTimeSeconds())LL"
+Emit "#define FX_REV_LATER $($revLater.ToUnixTimeSeconds())LL"
+Emit-Bytes 'k_crl_leaf_later' $crlLeafLater
+Emit-Bytes 'k_crl_leaf_before' $crlLeafBefore
+Emit-Bytes 'k_crl_inter_empty' $crlInterEmpty
+Emit-Bytes 'k_crl_root' $crlRoot
+Emit-Bytes 'k_crl_root_tsa' $crlRootTsa
+Emit-Bytes 'k_crl_bad_sig' $crlBadSig
+Emit-Bytes 'k_crl_delta' $crlDelta
+Emit-Bytes 'k_crl_unknown_crit' $crlUnknownCrit
+Emit-Bytes 'k_crl_idp_ca' $crlIdpCa
+Emit-Bytes 'k_crl_idp_user' $crlIdpUser
+Emit-Bytes 'k_crl_idp_reasons' $crlIdpReasons
+Emit-Bytes 'k_crl_idp_names' $crlIdpNames
+Emit-Bytes 'k_crl_entry_issuer' $crlEntryIssuer
+Emit-Bytes 'k_crl_other_key' $crlOtherKey
+Emit '/* A code-signing leaf under k_cert_inter whose cRLDistributionPoints names'
+Emit '   http://crl.test/inter.crl. */'
+Emit-Bytes 'k_cert_cdp_leaf' $cdpLeaf.RawData
 
 Remove-Item -Recurse -Force $work
 
@@ -838,6 +996,13 @@ $seeds = @{
     'authenticode/eku_inter.bin' = $ekuImage
     'authenticode/ts_usage.bin'  = $tsUsageImage
     'x509/pss_leaf.der'          = $pssLeaf.RawData
+    'x509/cdp_leaf.der'          = $cdpLeaf.RawData
+    'crl/leaf_later.crl'         = $crlLeafLater
+    'crl/chain.bin'              = [byte[]]($crlLeafLater + $inter.RawData + $leaf.RawData + $crlRoot + $root.RawData)
+    'crl/root_tsa.crl'           = $crlRootTsa
+    'crl/idp_names.crl'          = $crlIdpNames
+    'crl/entry_issuer.crl'       = $crlEntryIssuer
+    'crl/delta_crit.crl'         = (New-Crl $inter $interKey @(@{ Serial = $leaf; Time = $revBefore; Reason = 0 }) $crlThis $crlNext -Delta -UnknownCrit -Idp @{ OnlyUser = $true; Reasons = $true })
 }
 foreach ($s in $seeds.GetEnumerator()) {
     $path = Join-Path $corpus $s.Key

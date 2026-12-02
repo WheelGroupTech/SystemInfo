@@ -4,8 +4,8 @@
  *
  * The parser records where each field is; the views point into the
  * caller's buffer, so the certificate bytes must outlive the wgt_x509.
- * Policy (validity periods, path length, name constraints, revocation) is
- * left to the caller; only the extensions needed to build and judge a
+ * Policy (validity periods, path length, name constraints) is left to the
+ * caller, and revocation to wgt_crl.h; only the extensions needed to build and judge a
  * code-signing chain are decoded.
  */
 #ifndef WGT_X509_H
@@ -34,6 +34,8 @@ WGT_BEGIN_DECLS
 #define WGT_X509_F_EKU_LIFETIME   0x0400u /* extendedKeyUsage lists Microsoft's lifetime
                                              signing (1.3.6.1.4.1.311.10.3.13): signatures
                                              expire with the certificate, timestamp or not */
+#define WGT_X509_F_KU_CRL_SIGN    0x0800u /* keyUsage cRLSign */
+#define WGT_X509_F_CDP            0x1000u /* cRLDistributionPoints present */
 
 typedef struct wgt_x509 {
     wgt_span whole;        /* the Certificate */
@@ -52,6 +54,8 @@ typedef struct wgt_x509 {
     wgt_span aki;          /* authorityKeyIdentifier keyIdentifier; empty if absent */
     wgt_span eku;          /* extendedKeyUsage: the KeyPurposeIds, without their
                               SEQUENCE header; empty if absent (WGT_X509_F_EKU says) */
+    wgt_span cdp;          /* cRLDistributionPoints: the DistributionPoints, without
+                              their SEQUENCE header; empty if absent (WGT_X509_F_CDP) */
 } wgt_x509;
 
 /*

@@ -23,6 +23,7 @@ static const uint8_t oid_cp[] = { 0x55, 0x1D, 0x20 };
 static const uint8_t oid_pc[] = { 0x55, 0x1D, 0x24 };
 static const uint8_t oid_aki[] = { 0x55, 0x1D, 0x23 };
 static const uint8_t oid_eku[] = { 0x55, 0x1D, 0x25 };
+static const uint8_t oid_cdp[] = { 0x55, 0x1D, 0x1F };
 static const uint8_t oid_eku_any[] = { 0x55, 0x1D, 0x25, 0x00 };
 static const uint8_t oid_kp_time_stamping[] = { /* 1.3.6.1.5.5.7.3.8 */
     0x2B, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x08 };
@@ -243,7 +244,7 @@ static wgt_status ext_basic_constraints(wgt_span v, wgt_x509 *out)
     return body.len == 0 && v.len == 0 ? WGT_OK : WGT_E_MALFORMED;
 }
 
-/* KeyUsage ::= BIT STRING { digitalSignature (0), ..., keyCertSign (5), ... } */
+/* KeyUsage ::= BIT STRING { digitalSignature (0), ..., keyCertSign (5), cRLSign (6), ... } */
 static wgt_status ext_key_usage(wgt_span v, wgt_x509 *out)
 {
     wgt_der_elem bits;
@@ -257,6 +258,8 @@ static wgt_status ext_key_usage(wgt_span v, wgt_x509 *out)
             out->flags |= WGT_X509_F_KU_SIGN;
         if (bits.value.p[1] & 0x04u)
             out->flags |= WGT_X509_F_KU_CERT_SIGN;
+        if (bits.value.p[1] & 0x02u)
+            out->flags |= WGT_X509_F_KU_CRL_SIGN;
     }
     return WGT_OK;
 }
@@ -347,6 +350,15 @@ static wgt_status parse_extensions(wgt_span exts, wgt_x509 *out)
         } else if (OID_IS(&oid, oid_aki)) {
             bit = 1u << 4;
             CHECK(ext_aki(v, out));
+        } else if (OID_IS(&oid, oid_cdp)) {
+            /* CRLDistributionPoints ::= SEQUENCE SIZE (1..MAX) OF DistributionPoint;
+             * wgt_crl_covers reads the points. */
+            bit = 1u << 5;
+            CHECK(wgt_der_expect(&v, WGT_DER_SEQUENCE, &b));
+            if (v.len != 0 || b.value.len == 0)
+                return WGT_E_MALFORMED;
+            out->flags |= WGT_X509_F_CDP;
+            out->cdp = b.value;
         } else if (critical && !OID_IS(&oid, oid_san) && !OID_IS(&oid, oid_cp) &&
                    !OID_IS(&oid, oid_nc) && !OID_IS(&oid, oid_pc)) {
             /* Policy extensions a chain validator knows about are not

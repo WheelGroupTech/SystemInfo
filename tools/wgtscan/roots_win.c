@@ -14,7 +14,10 @@
  * and Windows Update keeps a signed list of more of them in the registry.
  *
  * Also where Windows keeps its catalogs: System32\CatRoot, one directory
- * per catalog database.
+ * per catalog database; and the CRLs it has: some in the CA and Root
+ * stores, and those it fetched in the URL cache of each account
+ * (CryptnetUrlCache\Content, next to OCSP responses, certificates, and
+ * other downloads).
  */
 #ifndef WIN32_LEAN_AND_MEAN
 #  define WIN32_LEAN_AND_MEAN
@@ -28,6 +31,7 @@
 #include "wgt/wgt_text.h"
 #include "catalogs.h"
 #include "distrust.h"
+#include "revocation.h"
 #include "roots.h"
 
 char *catalogs_system_dir(void)
@@ -202,4 +206,85 @@ wgt_status distrust_load_system(distrust *d, size_t *certs, size_t *listed)
     st = distrust_add_ctl(d, der, len); /* takes der */
     *listed = d->listed - before;
     return st;
+}
+
+static wgt_status add_store_crls(revocation *r, HCERTSTORE s, size_t *added)
+{
+    PCCRL_CONTEXT c = NULL;
+    wgt_status st;
+    bool a;
+
+    while ((c = CertEnumCRLsInStore(s, c)) != NULL) {
+        st = revocation_add(r, c->pbCrlEncoded, c->cbCrlEncoded, &a);
+        if (st == WGT_E_NO_MEMORY) {
+            CertFreeCRLContext(c);
+            return st;
+        }
+        if (a)
+            (*added)++;
+    }
+    return WGT_OK;
+}
+
+/* Adds the CRLs under the directory the environment variable var names, plus rel. */
+static wgt_status add_url_cache(revocation *r, const wchar_t *var, const wchar_t *rel,
+                                size_t *added)
+{
+    wchar_t dir[2 * MAX_PATH];
+    DWORD n = GetEnvironmentVariableW(var, dir, MAX_PATH);
+    size_t m = wcslen(rel), len, a = 0;
+    char *path;
+    wgt_status st;
+
+    if (n == 0 || n >= MAX_PATH || (size_t)n + m >= WGT_ARRAY_COUNT(dir))
+        return WGT_OK;
+    memcpy(dir + n, rel, (m + 1) * sizeof(wchar_t));
+    if (WGT_FAILED(wgt_wtf8_from_utf16((const uint16_t *)dir, n + m, NULL, 0, &len)))
+        return WGT_OK;
+    path = (char *)malloc(len + 1);
+    if (path == NULL)
+        return WGT_E_NO_MEMORY;
+    if (WGT_FAILED(wgt_wtf8_from_utf16((const uint16_t *)dir, n + m, path, len, &len))) {
+        free(path);
+        return WGT_OK;
+    }
+    path[len] = '\0';
+    st = revocation_load(r, path, &a); /* missing or unreadable: nothing to add */
+    free(path);
+    *added += a;
+    return st == WGT_E_NO_MEMORY ? st : WGT_OK;
+}
+
+wgt_status revocation_load_system(revocation *r, size_t *added)
+{
+    static const struct { const wchar_t *var, *rel; } caches[] = {
+        { L"USERPROFILE", L"\\AppData\\LocalLow\\Microsoft\\CryptnetUrlCache\\Content" },
+        { L"SystemRoot", L"\\System32\\config\\systemprofile\\AppData\\LocalLow\\Microsoft"
+                         L"\\CryptnetUrlCache\\Content" },
+        { L"SystemRoot", L"\\ServiceProfiles\\LocalService\\AppData\\LocalLow\\Microsoft"
+                         L"\\CryptnetUrlCache\\Content" },
+        { L"SystemRoot", L"\\ServiceProfiles\\NetworkService\\AppData\\LocalLow\\Microsoft"
+                         L"\\CryptnetUrlCache\\Content" },
+    };
+    static const wchar_t *const stores[] = { L"CA", L"Root" };
+    HCERTSTORE s;
+    wgt_status st;
+    size_t i;
+
+    *added = 0;
+    for (i = 0; i < WGT_ARRAY_COUNT(stores); i++) {
+        s = open_logical(stores[i]);
+        if (s == NULL)
+            continue;
+        st = add_store_crls(r, s, added);
+        CertCloseStore(s, 0);
+        if (WGT_FAILED(st))
+            return st;
+    }
+    for (i = 0; i < WGT_ARRAY_COUNT(caches); i++) {
+        st = add_url_cache(r, caches[i].var, caches[i].rel, added);
+        if (WGT_FAILED(st))
+            return st;
+    }
+    return WGT_OK;
 }

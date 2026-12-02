@@ -46,7 +46,8 @@ static void test_chain(void)
     static uint8_t copy[sizeof k_cert_leaf];
     wgt_x509 root, inter, leaf, c;
     wgt_sig_alg sa;
-    const uint32_t ca = WGT_X509_F_CA | WGT_X509_F_KU | WGT_X509_F_KU_CERT_SIGN;
+    const uint32_t ca = WGT_X509_F_CA | WGT_X509_F_KU | WGT_X509_F_KU_CERT_SIGN |
+                        WGT_X509_F_KU_CRL_SIGN;
 
     WGT_CHECK(parse(k_cert_root, sizeof k_cert_root, &root));
     WGT_CHECK(parse(k_cert_inter, sizeof k_cert_inter, &inter));

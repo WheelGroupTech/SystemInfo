@@ -7,8 +7,9 @@ system and identifies its format. Signature verification is under way:
 a Windows catalog: the image hash, the signer's RSA (PKCS#1 v1.5 or PSS) or
 ECDSA signature, the certificate chain up to a trusted root, the
 restrictions Microsoft's root program places on that root, the extended key
-usage of each certificate, distrusted certificates, the timestamp, validity
-periods, and nested signatures (see [Signatures](#signatures)).
+usage of each certificate, distrusted certificates, revocation against the
+CRLs at hand, the timestamp, validity periods, and nested signatures (see
+[Signatures](#signatures)).
 Mach-O code signatures and ELF signature schemes come next.
 
 All analysis code is portable C11 in one common core that compiles unchanged
@@ -31,6 +32,7 @@ include/wgt/              Core public headers
   wgt_pubkey.h            Public keys and the signature verifier contract
   wgt_x509.h              X.509 certificates
   wgt_trust.h             Trust anchors, their restrictions, and distrusted certificates
+  wgt_crl.h               Certificate revocation lists and the revocation source contract
   wgt_pe.h                PE image layout (checksum, certificate table, sections)
   wgt_authenticode.h      Embedded Authenticode signature checks
   wgt_catalog.h           Windows catalog files (.cat)
@@ -111,7 +113,7 @@ git remote add mac user@host:path/to/SystemInfo
 ## Running wgtscan
 
 ```sh
-wgtscan [-a] [-s [-T] [-t FILE]... [-A FILE]... [-C] [-c PATH]...] [-x] PATH...
+wgtscan [-a] [-s [-T] [-t FILE]... [-A FILE]... [-R PATH]... [-C] [-c PATH]...] [-x] PATH...
 ```
 
 Walks each path and prints one JSON object per line for every recognised
@@ -143,6 +145,13 @@ executable:
   `disallowedcertstl.cab`), and a Windows system keeps the current ones in
   the registry under
   `HKLM\SOFTWARE\Microsoft\SystemCertificates\AuthRoot\AutoUpdate`.
+- With `-s`, revocation is checked against the CRLs Windows has: those in
+  the CA and Root stores, and those it has fetched into the URL cache
+  (`AppData\LocalLow\Microsoft\CryptnetUrlCache\Content`) of the current
+  user and, when readable (run elevated), of the system's own accounts.
+  `-R PATH` also uses the CRLs in a PEM or DER file, or in every file
+  under a directory that holds one (repeatable); `-T` leaves the system's
+  out. Nothing is downloaded (see [Revocation](#revocation)).
 - With `-s`, the catalogs under `System32\CatRoot` are read first (on one
   Windows 11 machine, 4,817 catalogs and 338 MB: about 10 seconds in a
   release build), and each one's signature is checked once. `-c PATH` also
@@ -221,8 +230,19 @@ in `nested_sigs`, with the same fields:
   code signing), `disabled` or `not_before` (see
   [Root program restrictions](#root-program-restrictions)), `usage` (a
   certificate's extended key usage, the root's included, leaves out code
-  signing; see [Extended key usage](#extended-key-usage)), or
-  `disallowed` (a certificate in the chain is distrusted).
+  signing; see [Extended key usage](#extended-key-usage)), `revoked` (a
+  certificate in the chain was revoked at or before `valid_at`; see
+  [Revocation](#revocation)), or `disallowed` (a certificate in the chain
+  is distrusted).
+- `revocation` (only when there are CRLs): `good` when a CRL covers every
+  certificate in the chain below its root and lists none of them,
+  `unknown` when one is not covered, `revoked` when one was revoked at or
+  before the time the chain is judged at (`valid_at`), and `revoked_later`
+  when one was revoked only after it, which Windows does not hold against
+  the signature. For the last two, `revoked_cert`, `revoked_at`, and
+  `revocation_reason` (when the CRL gives one, such as `key_compromise`)
+  say which certificate and when. A timestamp's authority has the same
+  fields, judged at the timestamp's time.
 - `valid`: every certificate in the chain was within its validity period
   at `valid_at`: the time of the timestamp when it verifies, else the time
   of the scan (`now`). This is how Windows judges it: a timestamped
@@ -270,11 +290,11 @@ in `nested_sigs`, with the same fields:
 - Old files signed with MD5 are checked like any other (`"digest_alg":"md5"`),
   but MD5 collisions are practical, so a match there is weak evidence.
 
-**What this does not check yet:** revocation (CRLs and OCSP). Windows
-downloads intermediates missing from the signature and its CA store from
-the address in the certificate, and roots from its root program when it
-first needs them, so a chain Windows would complete or trust may end early
-here. When the path found ends at a root that is expired, distrusted, or
+**What this does not check yet:** OCSP, and revocation beyond the CRLs at
+hand: nothing is downloaded. Windows downloads intermediates missing from
+the signature and its CA store from the address in the certificate, and
+roots from its root program when it first needs them, so a chain Windows
+would complete or trust may end early here. When the path found ends at a root that is expired, distrusted, or
 restricted against the signature, one other path through the carried
 certificates is tried (preferring roots that are none of those), but
 Windows searches more widely.
@@ -342,6 +362,41 @@ certificates whose only usage is Microsoft's root list signer
 (1.3.6.1.4.1.311.10.3.9), so `-A` judges those lists for that purpose;
 catalogs are judged for code signing.
 
+### Revocation
+
+Each certificate in a chain whose issuer the chain found is looked up in
+the CRLs that issuer signed, the timestamp authority's chain as well as the
+signer's. As for validity, the chain is judged at the timestamp's time
+when there is a verified one, else now. The rules were worked out against
+Windows 11's chain engine, by building chains to a test root it was told
+to trust (`CertGetCertificateChain` with an exclusive root store), with
+CRLs it fetched from a local web server or found in the signature:
+
+- A revocation counts only when its date is at or before the time the
+  chain is judged at. A certificate revoked after a signature was
+  timestamped does not spoil it, whatever the reason, key compromise
+  included; CAs that want old signatures to fail date the revocation back.
+  `certificateHold` counts like any other reason.
+- A CRL past its `nextUpdate` still revokes what it lists; one that does
+  not list a certificate then leaves its status unknown to Windows. Here
+  any CRL that covers a certificate makes it `good`, since a scan is
+  offline and the CRLs it has are rarely current.
+- A CRL with a bad signature is not used, and a revoked intermediate also
+  makes the status of the certificates below it unknown.
+- The chain engine also uses CRLs in the store of extra certificates it is
+  given, which `WinVerifyTrust` fills from the signature. None of the
+  165,442 signed files on the scanned machine carries a CRL, so they are
+  not read here.
+
+Windows does not check revocation at all for a chain that does not end at
+a trusted root, and `WinVerifyTrust` by default checks only the signer's
+chain (without its root); with `WTD_REVOKE_WHOLECHAIN` it checks the
+timestamp authority's chain too. This checks both, the root excepted.
+Only complete CRLs are used: delta CRLs, indirect CRLs, CRLs for some
+revocation reasons, and CRLs with unknown critical extensions cover
+nothing, and an issuing distribution point must name one of the
+certificate's own distribution points (RFC 5280).
+
 Distrusted certificates are those in Windows' Disallowed store and in its
 disallowed-certificate list (96 entries on that machine), or in a
 `-A disallowedcert.stl`. The list names each certificate by its signature
@@ -365,6 +420,16 @@ tested with signatures made by .NET and OpenSSL. 5 signers have the
 lifetime-signing usage; their certificates have expired, so they are not
 `valid`, and none is trusted either (they chain to Microsoft's development
 root).
+
+With revocation (155 CRLs in that machine's stores and URL cache, listing
+611,310 certificates) the trust results are unchanged, and no certificate
+was revoked by the time a chain is judged at. CRLs cover the whole chain
+of only 1,171 signers (558 nested, 4 catalog); the rest are `unknown`
+(most CRLs in the URL cache are for TLS certificates). 74
+timestamps in 71 files, made from 2010 to 2020, are `revoked_later`: their
+CA, GlobalSign Timestamping CA (G1 or G2), was revoked on 2026-08-31 for
+cessation of operation. `WinVerifyTrust` with `WTD_REVOKE_WHOLECHAIN`
+accepts them, reporting no revocation on the timestamp chain.
 
 The image hash covers the file up to the certificate table, leaving out the
 PE checksum and the certificate directory entry. This is the linear method

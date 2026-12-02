@@ -50,6 +50,7 @@ static const struct {
     { "authenticode", test_authenticode },
     { "catalog", test_catalog },
     { "policy", test_policy },
+    { "crl", test_crl },
 };
 
 /* Runs every test, or only those named on the command line. */

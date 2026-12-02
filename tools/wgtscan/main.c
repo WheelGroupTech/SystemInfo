@@ -2,7 +2,8 @@
 /*
  * wgtscan - find executable files and report their formats as JSON lines.
  *
- *   wgtscan [-a] [-s [-T] [-t FILE]... [-A FILE]... [-C] [-c PATH]...] [-x] PATH...
+ *   wgtscan [-a] [-s [-T] [-t FILE]... [-A FILE]... [-R PATH]... [-C] [-c PATH]...] [-x]
+ *           PATH...
  */
 #if defined(_WIN32)
 #  ifndef WIN32_LEAN_AND_MEAN
@@ -27,6 +28,7 @@
 #include "catalogs.h"
 #include "distrust.h"
 #include "links.h"
+#include "revocation.h"
 #include "roots.h"
 #include "walk.h"
 
@@ -39,7 +41,7 @@ typedef struct scan {
     uint64_t ts_ok, ts_bad, ts_none, nested_checked, nested_ok, trusted, untrusted;
     uint64_t cat_listed, cat_listed_unsigned, cat_ok, unsigned_unlisted, image_errors;
     uint64_t distrusted, d_disallowed, d_purpose, d_disabled, d_not_before, d_usage, lifetime;
-    uint64_t pss;
+    uint64_t pss, d_revoked, rev_good, rev_unknown, rev_later, rev_revoked;
     const wgt_trust_store *trust; /* NULL: trust is not checked */
     wgt_ac_params params;         /* for embedded signatures and catalogs alike */
     catalogs cats;
@@ -201,7 +203,7 @@ static void print_distrust(FILE *o, uint32_t d)
     static const struct { uint32_t bit; const char *name; } k[] = {
         { WGT_AC_D_DISALLOWED, "disallowed" }, { WGT_AC_D_PURPOSE, "purpose" },
         { WGT_AC_D_DISABLED, "disabled" },     { WGT_AC_D_NOT_BEFORE, "not_before" },
-        { WGT_AC_D_USAGE, "usage" },
+        { WGT_AC_D_USAGE, "usage" },           { WGT_AC_D_REVOKED, "revoked" },
     };
     size_t i;
     bool first = true;
@@ -214,6 +216,24 @@ static void print_distrust(FILE *o, uint32_t d)
         }
     }
     fputc(']', o);
+}
+
+/* What the CRLs say about a chain, when there are any. */
+static void print_revocation(FILE *o, const wgt_ac_signer *r)
+{
+    static const char *const names[] = { NULL, "unknown", "good", "revoked_later", "revoked" };
+    const char *reason;
+
+    if (r->rev == WGT_AC_REV_NOT_CHECKED || r->rev >= WGT_ARRAY_COUNT(names))
+        return;
+    fprintf(o, ",\"revocation\":\"%s\"", names[r->rev]);
+    if (r->rev != WGT_AC_REV_LATER && r->rev != WGT_AC_REV_REVOKED)
+        return;
+    print_name(o, "revoked_cert", r->revoked_name, r->revoked_name_len);
+    print_time(o, "revoked_at", r->rev_time);
+    reason = wgt_crl_reason_name(r->rev_reason);
+    if (reason != NULL)
+        fprintf(o, ",\"revocation_reason\":\"%s\"", reason);
 }
 
 /* A signer or time-stamping authority, its chain, and its validity. */
@@ -245,6 +265,7 @@ static void print_signer(FILE *o, const wgt_ac_signer *r, const char *eku, const
     print_verdict(o, "valid", r->time_status, WGT_E_EXPIRED);
     if (r->time_status == WGT_E_EXPIRED)
         print_name(o, "expired_cert", r->expired_name, r->expired_name_len);
+    print_revocation(o, r);
 }
 
 static void print_timestamp(FILE *o, const wgt_ac_timestamp *ts)
@@ -411,7 +432,17 @@ static void count_primary(scan *s, const wgt_ac_sig *g)
             s->d_not_before++;
         if (g->signer.distrust & WGT_AC_D_USAGE)
             s->d_usage++;
+        if (g->signer.distrust & WGT_AC_D_REVOKED)
+            s->d_revoked++;
     }
+    if (g->signer.rev == WGT_AC_REV_GOOD)
+        s->rev_good++;
+    else if (g->signer.rev == WGT_AC_REV_UNKNOWN)
+        s->rev_unknown++;
+    else if (g->signer.rev == WGT_AC_REV_LATER)
+        s->rev_later++;
+    else if (g->signer.rev == WGT_AC_REV_REVOKED)
+        s->rev_revoked++;
     if (g->signer.flags & WGT_AC_S_PSS)
         s->pss++;
     if (g->flags & WGT_AC_LIFETIME)
@@ -578,20 +609,23 @@ static void on_entry(void *ctx, const char *path, const walk_entry *e)
 
 static void usage(void)
 {
-    fputs("usage: wgtscan [-a] [-s [-T] [-t FILE]... [-A FILE]... [-C] [-c PATH]...] [-x] "
-          "PATH...\n"
+    fputs("usage: wgtscan [-a] [-s [-T] [-t FILE]... [-A FILE]... [-R PATH]... [-C] [-c PATH]...]\n"
+          "               [-x] PATH...\n"
           "  Walks each PATH and prints one JSON object per executable file.\n"
           "  -a       also report files whose format is not recognised\n"
           "  -s       check Authenticode signatures of PE files, embedded and in the\n"
           "           system's catalogs (reads whole files), trusting the system's\n"
           "           root certificates with their restrictions, completing chains\n"
-          "           from its intermediate certificates, and distrusting what it\n"
-          "           distrusts (Windows)\n"
+          "           from its intermediate certificates, distrusting what it\n"
+          "           distrusts, and checking revocation against the CRLs it has\n"
+          "           (Windows)\n"
           "  -t FILE  also trust the certificates in FILE (PEM or DER)\n"
           "  -T       do not use the system's certificate stores\n"
           "  -A FILE  apply a Windows root program list: authroot.stl restricts the\n"
           "           trusted roots it names; disallowedcert.stl names certificates\n"
           "           never to trust\n"
+          "  -R PATH  also check revocation against the CRLs in PATH (PEM or DER), or\n"
+          "           in the files under it\n"
           "  -c PATH  also use the catalog PATH, or the *.cat files under it\n"
           "  -C       do not use the system's catalogs\n"
           "  -x       stay on the filesystem of each PATH (Unix)\n",
@@ -601,7 +635,8 @@ static void usage(void)
 /* True for the options that take an argument. */
 static bool takes_arg(const char *opt)
 {
-    return strcmp(opt, "-t") == 0 || strcmp(opt, "-c") == 0 || strcmp(opt, "-A") == 0;
+    return strcmp(opt, "-t") == 0 || strcmp(opt, "-c") == 0 || strcmp(opt, "-A") == 0 ||
+           strcmp(opt, "-R") == 0;
 }
 
 /*
@@ -801,10 +836,47 @@ static bool load_trust(scan *s, roots *rt, roots *ca, distrust *d, bool no_syste
     return true;
 }
 
+/*
+ * Loads the CRLs: the system's unless no_system, then each -R PATH, and
+ * makes them the revocation source. Returns false after reporting a path
+ * that fails.
+ */
+static bool load_revocation(scan *s, revocation *rv, bool no_system, int argc, char **argv)
+{
+    size_t added = 0, total = 0;
+    wgt_status st;
+    int i;
+
+    if (!no_system) {
+        st = revocation_load_system(rv, &added);
+        if (WGT_FAILED(st) && st != WGT_E_UNSUPPORTED)
+            fprintf(stderr, "wgtscan: system CRLs: %s\n", wgt_status_name(st));
+        if (st == WGT_E_NO_MEMORY)
+            return false;
+        total += added;
+    }
+    for (i = 1; i + 1 < argc; i++) {
+        if (strcmp(argv[i], "-R") != 0)
+            continue;
+        st = revocation_load(rv, argv[++i], &added);
+        if (WGT_FAILED(st)) {
+            fprintf(stderr, "wgtscan: %s: %s\n", argv[i], wgt_status_name(st));
+            return false;
+        }
+        total += added;
+    }
+    s->params.revocation = revocation_source(rv, s->params.hash, s->params.pubkey, wgt_pal_heap());
+    if (rv->count != 0)
+        fprintf(stderr, "wgtscan: %llu CRLs listing %llu revoked certificates\n",
+                (unsigned long long)total, (unsigned long long)rv->entries);
+    return true;
+}
+
 static int run(int argc, char **argv)
 {
     static scan s; /* holds the catalog index */
     static distrust d;
+    static revocation rv;
     walk_opts opts;
     roots rt, ca;
     int i, npaths = 0, rc;
@@ -815,6 +887,7 @@ static int run(int argc, char **argv)
     memset(&rt, 0, sizeof rt);
     memset(&ca, 0, sizeof ca);
     memset(&d, 0, sizeof d);
+    memset(&rv, 0, sizeof rv);
     for (i = 1; i < argc; i++) {
         if (strcmp(argv[i], "-a") == 0)
             s.all = true;
@@ -848,8 +921,10 @@ static int run(int argc, char **argv)
         links_init(&s.links);
         s.params.links = &s.links.cache;
         if (!load_trust(&s, &rt, &ca, &d, no_system, argc, argv) ||
+            !load_revocation(&s, &rv, no_system, argc, argv) ||
             !load_catalogs(&s, no_catalogs, argc, argv)) {
             catalogs_free(&s.cats);
+            revocation_free(&rv);
             links_free(&s.links);
             distrust_free(&d);
             roots_free(&ca);
@@ -873,6 +948,7 @@ static int run(int argc, char **argv)
     if (npaths == 0) {
         usage();
         catalogs_free(&s.cats);
+        revocation_free(&rv);
         links_free(&s.links);
         distrust_free(&d);
         roots_free(&ca);
@@ -907,11 +983,18 @@ static int run(int argc, char **argv)
             fprintf(stderr,
                     "wgtscan: trust: %llu signers chain to a trusted root, %llu do not; "
                     "%llu distrusted (%llu disallowed, %llu purpose, %llu disabled, "
-                    "%llu not before, %llu usage)\n",
+                    "%llu not before, %llu usage, %llu revoked)\n",
                     (unsigned long long)s.trusted, (unsigned long long)s.untrusted,
                     (unsigned long long)s.distrusted, (unsigned long long)s.d_disallowed,
                     (unsigned long long)s.d_purpose, (unsigned long long)s.d_disabled,
-                    (unsigned long long)s.d_not_before, (unsigned long long)s.d_usage);
+                    (unsigned long long)s.d_not_before, (unsigned long long)s.d_usage,
+                    (unsigned long long)s.d_revoked);
+        if (s.params.revocation != NULL)
+            fprintf(stderr,
+                    "wgtscan: revocation: %llu signers' chains covered by CRLs, %llu not "
+                    "fully; %llu revoked by their time, %llu revoked only later\n",
+                    (unsigned long long)s.rev_good, (unsigned long long)s.rev_unknown,
+                    (unsigned long long)s.rev_revoked, (unsigned long long)s.rev_later);
         if (s.pss != 0)
             fprintf(stderr, "wgtscan: %llu signers with RSA-PSS signatures\n",
                     (unsigned long long)s.pss);
@@ -929,6 +1012,7 @@ static int run(int argc, char **argv)
     }
     rc = s.errors ? 1 : 0;
     catalogs_free(&s.cats);
+    revocation_free(&rv);
     links_free(&s.links);
     distrust_free(&d);
     roots_free(&ca);

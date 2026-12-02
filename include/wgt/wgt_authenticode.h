@@ -17,14 +17,17 @@
  * checked for ending at a certificate the caller trusts (an anchor is
  * looked for before the certificates carried, so a trusted root wins over
  * a cross-certificate for it), against the store's restrictions on that
- * anchor, and for certificates the store distrusts. Revocation is not
- * checked.
+ * anchor, and for certificates the store distrusts. With a
+ * wgt_revocation_source, each certificate in a chain is also looked up
+ * there, and one revoked at or before the time its chain is judged at
+ * makes the chain distrusted.
  */
 #ifndef WGT_AUTHENTICODE_H
 #define WGT_AUTHENTICODE_H
 
 #include "wgt/wgt_platform.h"
 #include "wgt/wgt_alloc.h"
+#include "wgt/wgt_crl.h"
 #include "wgt/wgt_hash.h"
 #include "wgt/wgt_pubkey.h"
 #include "wgt/wgt_reader.h"
@@ -91,6 +94,22 @@ WGT_BEGIN_DECLS
 #define WGT_AC_D_USAGE      0x10u /* a certificate in the chain, the anchor included, has
                                      an extendedKeyUsage that leaves out the chain's
                                      purpose (as for WGT_AC_D_PURPOSE) */
+#define WGT_AC_D_REVOKED    0x20u /* a certificate in the chain was revoked at or before
+                                     the time the chain is judged at (wgt_ac_signer.rev) */
+
+/*
+ * wgt_ac_signer.rev: the chain's revocation, from wgt_ac_params.revocation.
+ * Each certificate whose issuer the chain found (every one below its
+ * anchor or root) is looked up, as Windows checks a chain's revocation at
+ * the time it judges validity at: a revocation dated after that time does
+ * not count, whatever its reason.
+ */
+#define WGT_AC_REV_NOT_CHECKED 0u /* no revocation source */
+#define WGT_AC_REV_UNKNOWN     1u /* not all certificates could be looked up */
+#define WGT_AC_REV_GOOD        2u /* every certificate was looked up and none is revoked */
+#define WGT_AC_REV_LATER       3u /* one was revoked, but after the time judged at */
+#define WGT_AC_REV_REVOKED     4u /* one was revoked at or before that time (or no time
+                                     was known) */
 
 /* wgt_ac_timestamp.kind */
 #define WGT_AC_TS_NONE    0u
@@ -137,6 +156,12 @@ typedef struct wgt_ac_signer {
     char expired_name[WGT_AC_NAME_MAX]; /* when time_status is WGT_E_EXPIRED, the subject
                                            of the lowest certificate in the chain that was
                                            outside its validity period */
+    uint32_t rev;          /* WGT_AC_REV_* */
+    int32_t rev_reason;    /* REVOKED or LATER: WGT_CRL_REASON_* */
+    int64_t rev_time;      /* REVOKED or LATER: the revocation date */
+    size_t revoked_name_len;
+    char revoked_name[WGT_AC_NAME_MAX]; /* REVOKED or LATER: the subject of the lowest
+                                           certificate in the chain that was revoked */
 } wgt_ac_signer;
 
 typedef struct wgt_ac_timestamp {
@@ -233,6 +258,13 @@ typedef struct wgt_ac_params {
      * used; they are not trusted for being here.
      */
     const wgt_trust_store *intermediates;
+
+    /*
+     * NULL, or what is known about revocations (wgt_crl_list over CRLs,
+     * say). Each certificate of each chain is looked up once its issuer is
+     * found; see WGT_AC_REV_*.
+     */
+    const wgt_revocation_source *revocation;
 } wgt_ac_params;
 
 /*

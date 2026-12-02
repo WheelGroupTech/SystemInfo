@@ -13,6 +13,7 @@ set(WGT_CORE_SOURCES
     pk/wgt_pubkey.c
     x509/wgt_x509.c
     x509/wgt_trust.c
+    x509/wgt_crl.c
     sig/wgt_authenticode.c
     sig/wgt_catalog.c
     sig/wgt_ctl.c

@@ -633,6 +633,12 @@ typedef struct chain_walk {
     uint32_t distrust; /* WGT_AC_D_* */
     wgt_span root;     /* name where the chain ends */
     wgt_span expired;  /* subject of the lowest certificate not valid at t */
+    uint32_t links;    /* certificates looked up for revocation */
+    uint32_t good;     /* of those, the ones known not to be revoked */
+    uint32_t rev;      /* 0, WGT_AC_REV_LATER, or WGT_AC_REV_REVOKED */
+    int32_t rev_reason;
+    int64_t rev_time;
+    wgt_span revoked;  /* subject of the lowest certificate behind rev */
 } chain_walk;
 
 /*
@@ -653,6 +659,44 @@ static void walk_cert(const sig_work *w, const wgt_ac_params *p, const wgt_x509 
     c->vt = have_t ? wgt_x509_valid_at(x, t) : WGT_E_UNSUPPORTED;
     if (c->vt == WGT_E_EXPIRED)
         c->expired = x->subject;
+}
+
+/*
+ * Looks cert (whose subject is subject), which issuer issued, up in
+ * p->revocation for a chain judged at t. A revocation at or before t (any,
+ * without a t) distrusts the chain; a later one is only reported, as
+ * Windows judges revocation at the time it judges validity at.
+ */
+static void walk_revocation(const wgt_ac_params *p, wgt_span cert, wgt_span subject,
+                            wgt_span issuer, bool have_t, int64_t t, chain_walk *c)
+{
+    const wgt_revocation_source *rs = p->revocation;
+    wgt_rev_info ri;
+
+    if (rs == NULL || rs->check_fn == NULL)
+        return;
+    c->links++;
+    wgt_memset(&ri, 0, sizeof ri);
+    ri.state = WGT_REV_UNKNOWN;
+    rs->check_fn(rs->ctx, cert, issuer, &ri);
+    if (ri.state == WGT_REV_GOOD) {
+        c->good++;
+        return;
+    }
+    if (ri.state != WGT_REV_REVOKED || c->rev == WGT_AC_REV_REVOKED)
+        return;
+    if (!have_t || ri.time <= t) {
+        c->rev = WGT_AC_REV_REVOKED;
+        if (p->trust != NULL)
+            c->distrust |= WGT_AC_D_REVOKED;
+    } else if (c->rev == 0) {
+        c->rev = WGT_AC_REV_LATER;
+    } else {
+        return; /* a lower certificate was already revoked later */
+    }
+    c->rev_reason = ri.reason;
+    c->rev_time = ri.time;
+    c->revoked = subject;
 }
 
 /* True when a policy rule limited to the purposes in l applies to w's chain. */
@@ -760,6 +804,7 @@ static void walk_anchor(sig_work *w, const wgt_ac_params *p, bool same, bool hav
         c->flags |= WGT_AC_S_ROOT_INCLUDED;
     } else {
         c->len++;
+        walk_revocation(p, w->cur.whole, w->cur.subject, w->cand.whole, have_t, t, c);
         walk_cert(w, p, &w->cand, have_t, t, c);
     }
     walk_policy(w, p, w->cand.whole, have_t, t, c);
@@ -778,6 +823,7 @@ static void walk_anchor(sig_work *w, const wgt_ac_params *p, bool same, bool hav
 static void walk_chain(sig_work *w, const wgt_alloc *a, const wgt_ac_params *p,
                        wgt_span certs, bool have_t, int64_t t, bool strict, chain_walk *c)
 {
+    wgt_span below, below_subject;
     bool same;
 
     c->st = WGT_OK;
@@ -785,7 +831,10 @@ static void walk_chain(sig_work *w, const wgt_alloc *a, const wgt_ac_params *p,
     c->len = 1;
     c->flags = 0;
     c->distrust = 0;
-    c->root = c->expired = wgt_span_make(NULL, 0);
+    c->root = c->expired = c->revoked = wgt_span_make(NULL, 0);
+    c->links = c->good = c->rev = 0;
+    c->rev_reason = WGT_CRL_REASON_NONE;
+    c->rev_time = 0;
     for (;;) {
         walk_cert(w, p, &w->cur, have_t, t, c);
         if (p->trust != NULL && find_anchor(w, a, p, have_t, t, strict, &same)) {
@@ -801,7 +850,11 @@ static void walk_chain(sig_work *w, const wgt_alloc *a, const wgt_ac_params *p,
             c->st = WGT_E_MALFORMED; /* a cycle, or absurdly long */
             break;
         }
+        below = w->cur.whole;
+        below_subject = w->cur.subject;
         c->st = find_issuer(w, a, p, certs, have_t, t);
+        if (c->st == WGT_OK)
+            walk_revocation(p, below, below_subject, w->cur.whole, have_t, t, c);
         if (WGT_FAILED(c->st) && strict && find_anchor(w, a, p, have_t, t, false, &same)) {
             walk_anchor(w, p, same, have_t, t, c);
             return;
@@ -862,6 +915,14 @@ static void check_chain(sig_work *w, const wgt_alloc *a, const wgt_ac_params *p,
     if (c.expired.len != 0)
         set_name(r->expired_name, &r->expired_name_len, c.expired);
     set_name(r->root_name, &r->root_name_len, c.root);
+    r->rev = p->revocation == NULL               ? WGT_AC_REV_NOT_CHECKED
+             : c.rev != 0                        ? c.rev
+             : c.links != 0 && c.good == c.links ? WGT_AC_REV_GOOD
+                                                 : WGT_AC_REV_UNKNOWN;
+    r->rev_reason = c.rev_reason;
+    r->rev_time = c.rev_time;
+    if (c.revoked.len != 0)
+        set_name(r->revoked_name, &r->revoked_name_len, c.revoked);
 }
 
 /* ---- Timestamps -------------------------------------------------------- */
@@ -956,6 +1017,7 @@ static void init_signer(wgt_ac_signer *r)
 {
     r->status = r->chain_status = r->time_status = r->trust_status =
         WGT_E_UNSUPPORTED; /* not checked */
+    r->rev_reason = WGT_CRL_REASON_NONE;
 }
 
 /*
@@ -1039,7 +1101,8 @@ bool wgt_sig_params_ok(const wgt_alloc *a, const wgt_ac_params *p)
 {
     return a != NULL && p != NULL && p->hash != NULL &&
            (p->trust == NULL || p->trust->find_fn != NULL) &&
-           (p->intermediates == NULL || p->intermediates->find_fn != NULL);
+           (p->intermediates == NULL || p->intermediates->find_fn != NULL) &&
+           (p->revocation == NULL || p->revocation->check_fn != NULL);
 }
 
 wgt_status wgt_sig_check(const wgt_alloc *a, const wgt_ac_params *p, wgt_span ci,

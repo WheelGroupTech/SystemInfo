@@ -47,5 +47,6 @@ void test_x509(void);
 void test_authenticode(void);
 void test_catalog(void);
 void test_policy(void);
+void test_crl(void);
 
 #endif /* WGT_TEST_H */
