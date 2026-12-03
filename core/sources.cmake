@@ -10,6 +10,7 @@ set(WGT_CORE_SOURCES
     hash/wgt_hash.c
     der/wgt_der.c
     pe/wgt_pe.c
+    macho/wgt_macho.c
     pk/wgt_pubkey.c
     x509/wgt_x509.c
     x509/wgt_trust.c
@@ -17,4 +18,5 @@ set(WGT_CORE_SOURCES
     sig/wgt_authenticode.c
     sig/wgt_catalog.c
     sig/wgt_ctl.c
+    sig/wgt_codesign.c
 )

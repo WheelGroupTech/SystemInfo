@@ -113,6 +113,13 @@ wgt_status wgt_x509_valid_at(const wgt_x509 *cert, int64_t t);
  */
 wgt_status wgt_x509_display_name(wgt_span name, char *buf, size_t cap, size_t *len);
 
+/*
+ * Writes the first organizationalUnitName of a Name as display_name
+ * writes names (Apple puts a developer's team identifier there). Fails
+ * with WGT_E_NOT_FOUND when there is none.
+ */
+wgt_status wgt_x509_name_ou(wgt_span name, char *buf, size_t cap, size_t *len);
+
 WGT_END_DECLS
 
 #endif /* WGT_X509_H */

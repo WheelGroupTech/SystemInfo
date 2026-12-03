@@ -47,6 +47,10 @@ static const uint8_t oid_kp_time_stamping[] = { /* 1.3.6.1.5.5.7.3.8 */
     0x2B, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x08 };
 static const uint8_t oid_rfc3161_timestamp[] = { /* 1.3.6.1.4.1.311.3.3.1 */
     0x2B, 0x06, 0x01, 0x04, 0x01, 0x82, 0x37, 0x03, 0x03, 0x01 };
+static const uint8_t oid_data[] = { /* 1.2.840.113549.1.7.1 */
+    0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x07, 0x01 };
+static const uint8_t oid_time_stamp_token[] = { /* 1.2.840.113549.1.9.16.2.14 */
+    0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x09, 0x10, 0x02, 0x0E };
 
 static const struct {
     wgt_hash_alg alg;
@@ -99,6 +103,15 @@ typedef struct sig_work {
     size_t purpose_len;
     bool have_nb;           /* leaf_nb is set */
     int64_t leaf_nb;        /* the end certificate's notBefore */
+
+    /* How signatures are framed (set once; see sig_work_init). */
+    bool ber;                /* indefinite lengths in the SignedData's outer layers */
+    const uint8_t *ts_oid;   /* the unsigned attribute holding an RFC 3161 token */
+    size_t ts_oid_len;
+    bool ms;                 /* Windows' rules: a PKCS#9 countersignature is a
+                                timestamp too, and lifetime signing counts */
+    wgt_span detached;       /* the content of an id-data signature */
+    wgt_span signer_cert;    /* the last signature's signer certificate, once found */
 } sig_work;
 
 #define CHECK(expr)                                                            \
@@ -240,37 +253,80 @@ static wgt_status parse_signer(wgt_span in, cms_signer *s)
  * SpcIndirectDataContent SEQUENCE whose messageDigest covers only its
  * contents octets (a PKCS#7 v1.5 quirk); an RFC 3161 token's is an OCTET
  * STRING holding the DER TSTInfo, which messageDigest covers whole. Either
- * way out->content is what messageDigest covers. Anything after the
- * ContentInfo (the certificate table's zero padding) is ignored.
+ * way out->content is what messageDigest covers. For id-data the content
+ * must be detached (absent here), as Apple's code signatures are; the
+ * caller supplies it. Anything after the ContentInfo (the certificate
+ * table's zero padding) is ignored.
+ *
+ * With ber, the ContentInfo, its [0], the SignedData, and the
+ * encapContentInfo may have indefinite lengths, as Apple's CMS encoder
+ * writes them; everything inside them must still be DER.
  */
+
+/*
+ * Opens the constructed element tag at the front of *in. A definite one
+ * is read past and *body is its contents. An indefinite one (only with
+ * ber) leaves *in alone, *body runs to the end of *in, and cons_close
+ * must then find its end-of-contents octets.
+ */
+static wgt_status cons_open(wgt_span *in, uint8_t tag, bool ber, wgt_span *body, bool *indef)
+{
+    wgt_der_elem e;
+
+    if (ber && in->len >= 2 && in->p[0] == tag && in->p[1] == 0x80u) {
+        *body = wgt_span_make(in->p + 2, in->len - 2);
+        *indef = true;
+        return WGT_OK;
+    }
+    *indef = false;
+    CHECK(wgt_der_expect(in, tag, &e));
+    *body = e.value;
+    return WGT_OK;
+}
+
+/* Closes what cons_open opened; body is what is left of its contents. */
+static wgt_status cons_close(wgt_span *in, wgt_span body, bool indef)
+{
+    if (!indef)
+        return WGT_OK;
+    if (body.len < 2 || body.p[0] != 0 || body.p[1] != 0)
+        return WGT_E_MALFORMED;
+    *in = wgt_span_make(body.p + 2, body.len - 2);
+    return WGT_OK;
+}
+
 static wgt_status parse_signed_data(wgt_span blob, const uint8_t *type, size_t type_len,
-                                    cms_signed *out)
+                                    bool ber, cms_signed *out)
 {
     wgt_der_elem e, signer;
-    wgt_span body, sd, t;
+    wgt_span body, x, sd, enc, t;
+    bool i_ci, i_x, i_sd, i_enc;
 
     wgt_memset(out, 0, sizeof *out);
-    CHECK(wgt_der_expect(&blob, WGT_DER_SEQUENCE, &e));
-    body = e.value;
+    CHECK(cons_open(&blob, WGT_DER_SEQUENCE, ber, &body, &i_ci));
     CHECK(wgt_der_expect(&body, WGT_DER_OID, &e));
     if (!OID_IS(&e, oid_signed_data))
         return WGT_E_MALFORMED;
-    CHECK(wgt_der_expect(&body, WGT_DER_CTX_CONS(0), &e));
-    t = e.value;
-    CHECK(wgt_der_expect(&t, WGT_DER_SEQUENCE, &e));
-    sd = e.value;
+    CHECK(cons_open(&body, WGT_DER_CTX_CONS(0), ber, &x, &i_x));
+    CHECK(cons_open(&x, WGT_DER_SEQUENCE, ber, &sd, &i_sd));
 
     CHECK(wgt_der_expect(&sd, WGT_DER_INTEGER, &e));
     CHECK(wgt_der_expect(&sd, WGT_DER_SET, &e));
-    CHECK(wgt_der_expect(&sd, WGT_DER_SEQUENCE, &e));
-    t = e.value;
-    CHECK(wgt_der_expect(&t, WGT_DER_OID, &e));
+    CHECK(cons_open(&sd, WGT_DER_SEQUENCE, ber, &enc, &i_enc));
+    CHECK(wgt_der_expect(&enc, WGT_DER_OID, &e));
     if (!wgt_der_oid_is(&e, type, type_len))
         return WGT_E_MALFORMED;
-    CHECK(wgt_der_expect(&t, WGT_DER_CTX_CONS(0), &e));
-    t = e.value;
-    CHECK(wgt_der_expect(&t, type == oid_tst_info ? WGT_DER_OCTET_STRING : WGT_DER_SEQUENCE, &e));
-    out->content = e.value;
+    if (type == oid_data) {
+        if (wgt_der_peek(enc, WGT_DER_CTX_CONS(0)))
+            return WGT_E_UNSUPPORTED; /* only detached content */
+    } else {
+        CHECK(wgt_der_expect(&enc, WGT_DER_CTX_CONS(0), &e));
+        t = e.value;
+        CHECK(wgt_der_expect(&t, type == oid_tst_info ? WGT_DER_OCTET_STRING : WGT_DER_SEQUENCE,
+                             &e));
+        out->content = e.value;
+    }
+    CHECK(cons_close(&sd, enc, i_enc));
 
     if (wgt_der_peek(sd, WGT_DER_CTX_CONS(0))) {
         CHECK(wgt_der_read(&sd, &e));
@@ -288,6 +344,10 @@ static wgt_status parse_signed_data(wgt_span blob, const uint8_t *type, size_t t
     }
     if (out->signers == 0)
         return WGT_E_MALFORMED;
+    /* The end-of-contents octets of whatever was indefinite, innermost first. */
+    CHECK(cons_close(&x, sd, i_sd));
+    CHECK(cons_close(&body, x, i_x));
+    CHECK(cons_close(&blob, body, i_ci));
     return parse_signer(signer.value, &out->signer);
 }
 
@@ -295,7 +355,7 @@ wgt_status wgt_sig_content(wgt_span ci, const uint8_t *type, size_t type_len, wg
 {
     cms_signed sd;
 
-    CHECK(parse_signed_data(ci, type, type_len, &sd));
+    CHECK(parse_signed_data(ci, type, type_len, false, &sd));
     *content = sd.content;
     return WGT_OK;
 }
@@ -939,7 +999,7 @@ static void check_rfc3161(sig_work *w, const wgt_alloc *a, const wgt_ac_params *
     wgt_span imprint = wgt_span_make(NULL, 0);
 
     ts->kind = WGT_AC_TS_RFC3161;
-    ts->status = parse_signed_data(token, oid_tst_info, sizeof oid_tst_info, &w->tok);
+    ts->status = parse_signed_data(token, oid_tst_info, sizeof oid_tst_info, w->ber, &w->tok);
     if (WGT_SUCCEEDED(ts->status))
         ts->status = parse_tst_info(w->tok.content, &ts->alg, &imprint, &ts->time);
     if (WGT_FAILED(ts->status))
@@ -1001,9 +1061,9 @@ static void check_timestamp(sig_work *w, const wgt_alloc *a, const wgt_ac_params
     wgt_span certs = w->sd.certs;
     wgt_der_elem v;
 
-    if (find_attr_value(attrs, oid_rfc3161_timestamp, sizeof oid_rfc3161_timestamp, &v))
+    if (find_attr_value(attrs, w->ts_oid, w->ts_oid_len, &v))
         check_rfc3161(w, a, p, v.whole, sig_value, ts);
-    else if (find_attr_value(attrs, oid_countersignature, sizeof oid_countersignature, &v))
+    else if (w->ms && find_attr_value(attrs, oid_countersignature, sizeof oid_countersignature, &v))
         check_pkcs9(w, a, p, &v, sig_value, certs, ts);
     else
         ts->status = WGT_E_NOT_FOUND;
@@ -1012,6 +1072,26 @@ static void check_timestamp(sig_work *w, const wgt_alloc *a, const wgt_ac_params
 }
 
 /* ---- One signature ----------------------------------------------------- */
+
+/*
+ * Clears w (the check budget starts at zero) and sets how signatures are
+ * framed: Windows' (DER, Microsoft's RFC 3161 attribute, PKCS#9
+ * countersignatures, lifetime signing) or Apple's (BER outer layers,
+ * id-aa-timeStampToken).
+ */
+static void sig_work_init(sig_work *w, bool ms)
+{
+    wgt_memset(w, 0, sizeof *w);
+    w->ms = ms;
+    w->ber = !ms;
+    if (ms) {
+        w->ts_oid = oid_rfc3161_timestamp;
+        w->ts_oid_len = sizeof oid_rfc3161_timestamp;
+    } else {
+        w->ts_oid = oid_time_stamp_token;
+        w->ts_oid_len = sizeof oid_time_stamp_token;
+    }
+}
 
 static void init_signer(wgt_ac_signer *r)
 {
@@ -1024,7 +1104,8 @@ static void init_signer(wgt_ac_signer *r)
  * Checks everything about the signature ci, a SignedData of content type
  * type, except the image hash, which is computed for all signatures at
  * once. For Authenticode's SpcIndirectDataContent, the image hash it
- * records is read too. Returns false when ci does not parse.
+ * records is read too; for id-data, the content is w->detached. Returns
+ * false when ci does not parse.
  */
 static bool check_one(sig_work *w, const wgt_alloc *a, const wgt_ac_params *p, wgt_span ci,
                       const uint8_t *type, size_t type_len, wgt_ac_sig *s)
@@ -1040,13 +1121,15 @@ static bool check_one(sig_work *w, const wgt_alloc *a, const wgt_ac_params *p, w
     init_signer(&s->signer);
     init_signer(&s->ts.tsa);
     s->ts.status = WGT_E_NOT_FOUND;
-    st = parse_signed_data(ci, type, type_len, &w->sd);
+    st = parse_signed_data(ci, type, type_len, w->ber, &w->sd);
     if (WGT_SUCCEEDED(st) && spc)
         st = parse_spc(w->sd.content, &s->digest_alg, &digest);
     if (WGT_FAILED(st)) {
         s->status = st;
         return false;
     }
+    if (type == oid_data)
+        w->sd.content = w->detached;
     s->signers = w->sd.signers;
     s->certs = count_certs(w->sd.certs);
     s->signer_alg = w->sd.signer.alg;
@@ -1060,8 +1143,9 @@ static bool check_one(sig_work *w, const wgt_alloc *a, const wgt_ac_params *p, w
     }
     if (check_signer(w, a, p, &w->sd.signer, w->sd.content, w->sd.certs,
                      WGT_X509_F_EKU_CODE_SIGN, &s->signer)) {
+        w->signer_cert = w->cur.whole;
         /* A lifetime-signing certificate's signatures expire with it. */
-        if (w->cur.flags & WGT_X509_F_EKU_LIFETIME) {
+        if (w->ms && (w->cur.flags & WGT_X509_F_EKU_LIFETIME)) {
             s->flags |= WGT_AC_LIFETIME;
             if (s->flags & WGT_AC_TIME_FROM_TS) {
                 s->flags &= ~WGT_AC_TIME_FROM_TS;
@@ -1117,10 +1201,41 @@ wgt_status wgt_sig_check(const wgt_alloc *a, const wgt_ac_params *p, wgt_span ci
         out->status = WGT_E_NO_MEMORY;
         return out->status;
     }
-    wgt_memset(w, 0, sizeof *w); /* the check budget starts at zero */
+    sig_work_init(w, true);
     w->sig_purpose = purpose;
     w->sig_purpose_len = purpose_len;
     (void)check_one(w, a, p, ci, type, type_len, out);
+    wgt_free_bytes(a, w, sizeof *w);
+    return out->status;
+}
+
+wgt_status wgt_sig_check_detached(const wgt_alloc *a, const wgt_ac_params *p, wgt_span ci,
+                                  wgt_span content, const uint8_t *purpose, size_t purpose_len,
+                                  wgt_ac_sig *out, wgt_span *signed_attrs,
+                                  wgt_span *signer_cert)
+{
+    sig_work *w;
+
+    wgt_memset(out, 0, sizeof *out);
+    *signed_attrs = *signer_cert = wgt_span_make(NULL, 0);
+    w = (sig_work *)wgt_alloc_bytes(a, sizeof *w);
+    if (w == NULL) {
+        out->status = WGT_E_NO_MEMORY;
+        return out->status;
+    }
+    sig_work_init(w, false);
+    w->sig_purpose = purpose;
+    w->sig_purpose_len = purpose_len;
+    w->detached = content;
+    if (check_one(w, a, p, ci, oid_data, sizeof oid_data, out) &&
+        w->sd.signer.signed_attrs.len != 0) {
+        /* The [0] IMPLICIT SET's contents: the attributes. */
+        wgt_span sa = w->sd.signer.signed_attrs;
+        wgt_der_elem e;
+        if (WGT_SUCCEEDED(wgt_der_read(&sa, &e)))
+            *signed_attrs = e.value;
+    }
+    *signer_cert = w->signer_cert;
     wgt_free_bytes(a, w, sizeof *w);
     return out->status;
 }
@@ -1330,7 +1445,7 @@ static wgt_status check_signatures(const wgt_alloc *a, const wgt_ac_params *p, w
         out->sig[0].status = WGT_E_NO_MEMORY;
         return WGT_E_NO_MEMORY;
     }
-    wgt_memset(w, 0, sizeof *w); /* the check budget starts at zero */
+    sig_work_init(w, true);
     w->sig_purpose = oid_kp_code_signing;
     w->sig_purpose_len = sizeof oid_kp_code_signing;
     if (check_one(w, a, p, blob, oid_spc_indirect_data, sizeof oid_spc_indirect_data,

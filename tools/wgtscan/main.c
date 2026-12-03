@@ -18,6 +18,7 @@
 #include <time.h>
 
 #include "wgt/wgt_authenticode.h"
+#include "wgt/wgt_codesign.h"
 #include "wgt/wgt_ctl.h"
 #include "wgt/wgt_detect.h"
 #include "wgt/wgt_pal.h"
@@ -42,6 +43,7 @@ typedef struct scan {
     uint64_t cat_listed, cat_listed_unsigned, cat_ok, unsigned_unlisted, image_errors;
     uint64_t distrusted, d_disallowed, d_purpose, d_disabled, d_not_before, d_usage, lifetime;
     uint64_t pss, d_revoked, rev_good, rev_unknown, rev_later, rev_revoked;
+    uint64_t cs_checked, cs_signed, cs_adhoc, cs_verified, cs_code_bad, cs_errors;
     const wgt_trust_store *trust; /* NULL: trust is not checked */
     wgt_ac_params params;         /* for embedded signatures and catalogs alike */
     catalogs cats;
@@ -115,32 +117,6 @@ static void print_flags(FILE *o, uint32_t flags)
             fprintf(o, "%s\"%s\"", first ? "" : ",", k[i].name);
             first = false;
         }
-    }
-    fputc(']', o);
-}
-
-/* Prints the architecture table of a universal Mach-O as "slices":[...].
- * Stops at the first unreadable entry and names it in "slices_error". */
-static void print_fat_slices(FILE *o, const wgt_reader *rd, uint32_t count)
-{
-    uint32_t i;
-
-    fputs(",\"slices\":[", o);
-    for (i = 0; i < count; i++) {
-        wgt_fat_slice sl;
-        wgt_status st = wgt_fat_slice_get(rd, i, &sl);
-        if (WGT_FAILED(st)) {
-            fprintf(o, "],\"slices_error\":\"%s\"", wgt_status_name(st));
-            return;
-        }
-        fprintf(o, "%s{\"arch\":\"%s\",\"machine\":\"%s\",\"machine_id\":%lu,"
-                   "\"cpusubtype\":%lu,\"offset\":%llu,\"size\":%llu",
-                i ? "," : "", wgt_macho_arch_name(sl.cputype, sl.cpusubtype),
-                wgt_machine_name(WGT_FMT_MACHO_FAT, sl.cputype),
-                (unsigned long)sl.cputype, (unsigned long)sl.cpusubtype,
-                (unsigned long long)sl.offset, (unsigned long long)sl.size);
-        print_flags(o, sl.flags);
-        fputc('}', o);
     }
     fputc(']', o);
 }
@@ -538,6 +514,289 @@ static void print_authenticode(scan *s, FILE *o, const wgt_reader *rd)
     fputc('}', o);
 }
 
+/* Reads the whole file at path; defined below. */
+static wgt_status read_whole(const char *path, uint8_t **out, size_t *len);
+
+static bool is_sep(char c)
+{
+#if defined(_WIN32)
+    return c == '/' || c == '\\';
+#else
+    return c == '/';
+#endif
+}
+
+/* Length of path[0..n) without its last component and the separator before it. */
+static size_t parent_len(const char *path, size_t n)
+{
+    while (n > 0 && !is_sep(path[n - 1]))
+        n--;
+    while (n > 1 && is_sep(path[n - 1]) && is_sep(path[n - 2]))
+        n--;
+    return n > 0 ? n - 1 : 0;
+}
+
+/* True when the last component of path[0..n) is name. */
+static bool last_is(const char *path, size_t n, const char *name)
+{
+    size_t k = strlen(name);
+    return n >= k + 1 && is_sep(path[n - k - 1]) && memcmp(path + n - k, name, k) == 0;
+}
+
+/* True when dir/name can be opened as a regular file. */
+static bool file_in(const char *dir, const char *name)
+{
+    char path[4096];
+    wgt_file *f;
+    int n = snprintf(path, sizeof path, "%s/%s", dir, name);
+
+    if (n < 0 || (size_t)n >= sizeof path || WGT_FAILED(wgt_file_open(path, &f)))
+        return false;
+    wgt_file_close(f);
+    return true;
+}
+
+/*
+ * The directory of the bundle whose main executable is at path, in buf:
+ * X.app/Contents for X.app/Contents/MacOS/X (apps, plug-ins, XPC
+ * services), X.framework/Versions/A for X.framework/Versions/A/X, or the
+ * executable's own directory when that holds an Info.plist (a shallow
+ * bundle, such as /usr/libexec/ApplicationFirewall). *info gets where
+ * Info.plist lies under it. False when path is in none of these.
+ */
+static bool bundle_dir(const char *path, char *buf, size_t cap, const char **info)
+{
+    size_t dir = parent_len(path, strlen(path)), up;
+    bool shallow = false;
+
+    if (dir == 0)
+        return false;
+    up = parent_len(path, dir);
+    if (last_is(path, dir, "MacOS") && last_is(path, up, "Contents")) {
+        *info = "Info.plist";
+        dir = up;
+    } else if (up != 0 && last_is(path, up, "Versions")) {
+        *info = "Resources/Info.plist";
+    } else {
+        *info = "Info.plist";
+        shallow = true;
+    }
+    if (dir + 1 > cap)
+        return false;
+    memcpy(buf, path, dir);
+    buf[dir] = '\0';
+    return !shallow || file_in(buf, *info);
+}
+
+/* Whether the file dir/name hashes to want, as a special slot of cs holds it. */
+static wgt_status bundle_file_ok(const scan *s, const wgt_codesign *cs, const char *dir,
+                                 const char *name, const uint8_t *want)
+{
+    uint8_t md[WGT_HASH_MAX_SIZE], *data;
+    char path[4096];
+    size_t len;
+    wgt_status st;
+    int n;
+
+    n = snprintf(path, sizeof path, "%s/%s", dir, name);
+    if (n < 0 || (size_t)n >= sizeof path)
+        return WGT_E_UNSUPPORTED;
+    st = read_whole(path, &data, &len);
+    if (WGT_FAILED(st))
+        return st;
+    st = wgt_hash_span(s->params.hash, wgt_pal_heap(), wgt_codesign_hash_alg(cs->hash_type),
+                       wgt_span_make(data, len), md, sizeof md);
+    free(data);
+    if (WGT_FAILED(st))
+        return st;
+    return memcmp(md, want, cs->hash_size) == 0 ? WGT_OK : WGT_E_BAD_SIGNATURE;
+}
+
+static const char *cs_hash_name(uint8_t type)
+{
+    switch (type) {
+    case WGT_CS_HASH_SHA1: return "sha1";
+    case WGT_CS_HASH_SHA256: return "sha256";
+    case WGT_CS_HASH_SHA256_TRUNCATED: return "sha256_truncated";
+    case WGT_CS_HASH_SHA384: return "sha384";
+    default: return "unknown";
+    }
+}
+
+/* The special slots that differ or whose component is missing, as "bad_slots":[...]. */
+static void print_bad_slots(FILE *o, uint32_t bad)
+{
+    static const char *const names[] = {
+        NULL, "info_plist", "requirements", "resources", "application", "entitlements",
+        "rep_specific", "der_entitlements", "launch_constraint_self",
+        "launch_constraint_parent", "launch_constraint_responsible", "library_constraint",
+    };
+    size_t k;
+    bool first = true;
+
+    fputs(",\"bad_slots\":[", o);
+    for (k = 1; k < WGT_ARRAY_COUNT(names); k++) {
+        if (bad & (1u << k)) {
+            fprintf(o, "%s\"%s\"", first ? "" : ",", names[k]);
+            first = false;
+        }
+    }
+    fputc(']', o);
+}
+
+/*
+ * Checks the code signature of one Mach-O image (a thin file, or the
+ * slice at base) and prints "codesign":{...}. When path lies in a bundle,
+ * the Info.plist and CodeResources files are checked against the slots
+ * that seal them; the resources CodeResources lists are not.
+ */
+static void print_codesign(scan *s, FILE *o, const wgt_reader *rd, uint64_t base, uint64_t size,
+                           const char *path)
+{
+    static wgt_codesign cs; /* the walk is single-threaded */
+    const wgt_ac_sig *g = &cs.sig;
+    const uint32_t chain = WGT_AC_S_SIG_OK | WGT_AC_S_CHAIN_OK;
+    wgt_status st, info_st = WGT_OK, res_st = WGT_OK;
+    const char *info = NULL;
+    char dir[4096];
+    bool bundle, code_ok, ok;
+    uint32_t bad;
+
+    st = wgt_codesign_check(rd, base, size, wgt_pal_heap(), &s->params, &cs);
+    if (st == WGT_E_INVALID_ARG)
+        return; /* not a Mach-O image: an ar archive in a universal static library */
+    s->cs_checked++;
+    bad = cs.bad_slots;
+    fputs(",\"codesign\":{", o);
+    fprintf(o, "\"signed\":%s", (cs.flags & WGT_CS_SIGNED) ? "true" : "false");
+    if (cs.flags & WGT_CS_SIGNED) {
+        s->cs_signed++;
+        print_bool(o, "adhoc", (cs.flags & WGT_CS_ADHOC) != 0);
+        print_name(o, "identifier", cs.ident, cs.ident_len);
+        print_name(o, "team", cs.team, cs.team_len);
+        print_hex(o, "cdhash", cs.cdhash, cs.cdhash_len < 20 ? cs.cdhash_len : 20u);
+        fprintf(o, ",\"hash\":\"%s\",\"cds\":%lu,\"cd_version\":%lu,\"cd_flags\":%lu",
+                cs_hash_name(cs.hash_type), (unsigned long)cs.cd_count,
+                (unsigned long)cs.cd_version, (unsigned long)cs.cd_flags);
+        if (cs.cd_flags & WGT_CS_CD_RUNTIME)
+            print_bool(o, "runtime", true);
+        if (cs.platform != 0)
+            fprintf(o, ",\"platform\":%u", (unsigned)cs.platform);
+        fprintf(o, ",\"code_limit\":%llu", (unsigned long long)cs.code_limit);
+        if (cs.page_status != WGT_OK || (cs.flags & WGT_CS_PAGES_OK)) {
+            print_verdict(o, "pages_ok", cs.page_status, WGT_E_BAD_SIGNATURE);
+            if (cs.page_status == WGT_E_BAD_SIGNATURE)
+                fprintf(o, ",\"bad_page\":%lu", (unsigned long)cs.bad_page);
+        }
+    }
+    if (WGT_SUCCEEDED(st) && (cs.flags & WGT_CS_SIGNED)) {
+        /*
+         * Slot 1 seals the bundle's Info.plist for a bundle's main
+         * executable, even one that embeds a plist too, and the embedded
+         * plist for anything else, such as a helper tool beside it. Which
+         * one this is would take the bundle's CFBundleExecutable, so the
+         * slot is taken to seal whichever of the two it matches.
+         */
+        bundle = (cs.slots & (1u << 1 | 1u << 3)) != 0 &&
+                 bundle_dir(path, dir, sizeof dir, &info);
+        bad &= ~(1u << 1);
+        print_bool(o, "slots_ok", bad == 0);
+        if (bad != 0)
+            print_bad_slots(o, bad);
+        if (cs.slots & (1u << 1)) {
+            info_st = bundle ? bundle_file_ok(s, &cs, dir, info, cs.info_hash)
+                             : WGT_E_NOT_FOUND;
+            if (info_st != WGT_OK && (cs.flags & WGT_CS_INFO_EMBEDDED))
+                info_st = (cs.bad_slots & (1u << 1)) ? WGT_E_BAD_SIGNATURE : WGT_OK;
+            print_verdict(o, "info_plist_ok", info_st, WGT_E_BAD_SIGNATURE);
+        }
+        if (cs.slots & (1u << 3)) {
+            res_st = bundle ? bundle_file_ok(s, &cs, dir, "_CodeSignature/CodeResources",
+                                             cs.resources_hash)
+                            : WGT_E_NOT_FOUND;
+            print_verdict(o, "resources_ok", res_st, WGT_E_BAD_SIGNATURE);
+        }
+    }
+
+    /* The signer. */
+    if ((cs.flags & WGT_CS_SIGNED) && !(cs.flags & WGT_CS_ADHOC)) {
+        if (!(cs.flags & WGT_CS_HAS_CMS)) {
+            print_bool(o, "has_cms", false);
+        } else if (g->signers != 0) {
+            fprintf(o, ",\"signer_alg\":\"%s\"", wgt_hash_name(g->signer_alg));
+            if (WGT_SUCCEEDED(g->status)) {
+                print_bool(o, "content_ok", (g->flags & WGT_AC_CONTENT_OK) != 0);
+                if (cs.flags & (WGT_CS_AGILITY_V1 | WGT_CS_AGILITY_V2))
+                    print_bool(o, "agility_ok", (cs.flags & WGT_CS_AGILITY_OK) != 0);
+            }
+            count_primary(s, g);
+            print_sig_signer(o, g);
+            if (cs.flags & WGT_CS_EXPIRY_OK)
+                print_bool(o, "expiry_allowed", true);
+            print_name(o, "signer_team", cs.signer_team, cs.signer_team_len);
+            if (cs.flags & WGT_CS_TEAM_DIFFERS)
+                print_bool(o, "team_differs", true);
+        }
+        if (WGT_FAILED(g->status) && g->status != WGT_E_NOT_FOUND)
+            fprintf(o, ",\"sig_error\":\"%s\"", wgt_status_name(g->status));
+    }
+
+    /* The verdict codesign --verify would give, short of the requirements. */
+    if (WGT_SUCCEEDED(st) && (cs.flags & WGT_CS_SIGNED)) {
+        code_ok = (cs.flags & WGT_CS_PAGES_OK) && bad == 0 && info_st == WGT_OK &&
+                  res_st == WGT_OK;
+        ok = code_ok;
+        if (cs.flags & WGT_CS_ADHOC) {
+            s->cs_adhoc++;
+        } else {
+            ok = ok && WGT_SUCCEEDED(g->status) && (g->flags & WGT_AC_CONTENT_OK) &&
+                 (cs.flags & WGT_CS_AGILITY_OK) && (g->signer.flags & chain) == chain &&
+                 ((g->signer.flags & WGT_AC_S_VALID) || (cs.flags & WGT_CS_EXPIRY_OK)) &&
+                 (s->trust == NULL || (g->signer.flags & WGT_AC_S_TRUSTED));
+        }
+        if (!code_ok)
+            s->cs_code_bad++;
+        if (ok)
+            s->cs_verified++;
+        print_bool(o, "verified", ok);
+    }
+    if (WGT_FAILED(st)) {
+        s->cs_errors++;
+        fprintf(o, ",\"error\":\"%s\"", wgt_status_name(st));
+    }
+    fputc('}', o);
+}
+
+/* Prints the architecture table of a universal Mach-O as "slices":[...],
+ * with each slice's code signature when asked. Stops at the first
+ * unreadable entry and names it in "slices_error". */
+static void print_fat_slices(scan *s, FILE *o, const wgt_reader *rd, uint32_t count,
+                             const char *path)
+{
+    uint32_t i;
+
+    fputs(",\"slices\":[", o);
+    for (i = 0; i < count; i++) {
+        wgt_fat_slice sl;
+        wgt_status st = wgt_fat_slice_get(rd, i, &sl);
+        if (WGT_FAILED(st)) {
+            fprintf(o, "],\"slices_error\":\"%s\"", wgt_status_name(st));
+            return;
+        }
+        fprintf(o, "%s{\"arch\":\"%s\",\"machine\":\"%s\",\"machine_id\":%lu,"
+                   "\"cpusubtype\":%lu,\"offset\":%llu,\"size\":%llu",
+                i ? "," : "", wgt_macho_arch_name(sl.cputype, sl.cpusubtype),
+                wgt_machine_name(WGT_FMT_MACHO_FAT, sl.cputype),
+                (unsigned long)sl.cputype, (unsigned long)sl.cpusubtype,
+                (unsigned long long)sl.offset, (unsigned long long)sl.size);
+        print_flags(o, sl.flags);
+        if (s->sigs && !(sl.flags & WGT_DF_TRUNCATED))
+            print_codesign(s, o, rd, sl.offset, sl.size, path);
+        fputc('}', o);
+    }
+    fputc(']', o);
+}
+
 static void print_error(scan *s, const char *path, wgt_status st)
 {
     s->errors++;
@@ -594,9 +853,11 @@ static void on_entry(void *ctx, const char *path, const walk_entry *e)
         printf(",\"subtype\":%lu", (unsigned long)r.subtype);
     print_flags(stdout, r.flags);
     if (r.format == WGT_FMT_MACHO_FAT)
-        print_fat_slices(stdout, wgt_file_reader(f), r.subtype);
+        print_fat_slices(s, stdout, wgt_file_reader(f), r.subtype, path);
     if (s->sigs && r.format == WGT_FMT_PE)
         print_authenticode(s, stdout, wgt_file_reader(f));
+    if (s->sigs && r.format == WGT_FMT_MACHO)
+        print_codesign(s, stdout, wgt_file_reader(f), 0, size, path);
     wgt_file_close(f);
     if (e->has_mode)
         printf(",\"exec_perm\":%s", (e->mode & 0111u) ? "true" : "false");
@@ -618,7 +879,8 @@ static void usage(void)
           "           root certificates with their restrictions, completing chains\n"
           "           from its intermediate certificates, distrusting what it\n"
           "           distrusts, and checking revocation against the CRLs it has\n"
-          "           (Windows)\n"
+          "           (Windows), and code signatures of Mach-O files, trusting\n"
+          "           the system's root certificates (macOS)\n"
           "  -t FILE  also trust the certificates in FILE (PEM or DER)\n"
           "  -T       do not use the system's certificate stores\n"
           "  -A FILE  apply a Windows root program list: authroot.stl restricts the\n"
@@ -960,12 +1222,20 @@ static int run(int argc, char **argv)
             (unsigned long long)s.files, (unsigned long long)s.matched,
             (unsigned long long)s.errors);
     if (s.sigs) {
-        fprintf(stderr,
-                "wgtscan: %llu PE files checked, %llu signed: %llu hash ok, %llu mismatch, "
-                "%llu errors\n",
-                (unsigned long long)s.sig_checked, (unsigned long long)s.sig_signed,
-                (unsigned long long)s.sig_ok, (unsigned long long)s.sig_bad,
-                (unsigned long long)s.sig_errors);
+        if (s.sig_checked != 0 || s.cs_checked == 0)
+            fprintf(stderr,
+                    "wgtscan: %llu PE files checked, %llu signed: %llu hash ok, %llu mismatch, "
+                    "%llu errors\n",
+                    (unsigned long long)s.sig_checked, (unsigned long long)s.sig_signed,
+                    (unsigned long long)s.sig_ok, (unsigned long long)s.sig_bad,
+                    (unsigned long long)s.sig_errors);
+        if (s.cs_checked != 0)
+            fprintf(stderr,
+                    "wgtscan: %llu Mach-O images checked, %llu signed (%llu ad hoc): "
+                    "%llu verified, %llu code mismatch, %llu errors\n",
+                    (unsigned long long)s.cs_checked, (unsigned long long)s.cs_signed,
+                    (unsigned long long)s.cs_adhoc, (unsigned long long)s.cs_verified,
+                    (unsigned long long)s.cs_code_bad, (unsigned long long)s.cs_errors);
         fprintf(stderr,
                 "wgtscan: signers: %llu verified, %llu bad signature, %llu not checked; "
                 "%llu chains ok\n",

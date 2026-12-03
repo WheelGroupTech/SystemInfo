@@ -637,3 +637,16 @@ wgt_status wgt_x509_display_name(wgt_span name, char *buf, size_t cap, size_t *l
         string_utf8(&v, buf, cap, len);
     return WGT_OK;
 }
+
+wgt_status wgt_x509_name_ou(wgt_span name, char *buf, size_t cap, size_t *len)
+{
+    wgt_der_elem v;
+
+    if (len == NULL || (buf == NULL && cap != 0))
+        return WGT_E_INVALID_ARG;
+    *len = 0;
+    if (!find_attr(name, oid_ou, sizeof oid_ou, &v))
+        return WGT_E_NOT_FOUND;
+    string_utf8(&v, buf, cap, len);
+    return WGT_OK;
+}

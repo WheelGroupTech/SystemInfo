@@ -98,7 +98,7 @@ WGT_INLINE bool wgt_rd_be32(wgt_span s, size_t off, uint32_t *v)
 
 WGT_INLINE bool wgt_rd_le64(wgt_span s, size_t off, uint64_t *v)
 {
-    uint32_t lo, hi;
+    uint32_t lo = 0, hi = 0; /* set below; GCC cannot always tell */
     if (!wgt_span_has(s, off, 8))
         return false;
     (void)wgt_rd_le32(s, off, &lo);
@@ -109,7 +109,7 @@ WGT_INLINE bool wgt_rd_le64(wgt_span s, size_t off, uint64_t *v)
 
 WGT_INLINE bool wgt_rd_be64(wgt_span s, size_t off, uint64_t *v)
 {
-    uint32_t hi, lo;
+    uint32_t hi = 0, lo = 0;
     if (!wgt_span_has(s, off, 8))
         return false;
     (void)wgt_rd_be32(s, off, &hi);

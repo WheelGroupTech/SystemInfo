@@ -53,12 +53,14 @@ if(WGT_BUILD_TOOLS)
     target_link_libraries(wgtscan PRIVATE wgt_pal wgt_crypto_soft)
     if(WIN32)
         target_link_libraries(wgtscan PRIVATE shell32 crypt32 advapi32)
+    elseif(APPLE)
+        target_link_libraries(wgtscan PRIVATE "-framework Security" "-framework CoreFoundation")
     endif()
     wgt_warnings(wgtscan)
 endif()
 
 # fuzz/fuzz_<name>.c for each name.
-set(WGT_FUZZ_TARGETS detect authenticode x509 catalog ctl crl)
+set(WGT_FUZZ_TARGETS detect authenticode x509 catalog ctl crl codesign)
 
 # ---- Tests ----------------------------------------------------------------
 if(WGT_BUILD_TESTS)
@@ -66,7 +68,8 @@ if(WGT_BUILD_TESTS)
     add_executable(wgt_tests tests/test_main.c tests/test_core.c tests/test_detect.c
                    tests/test_hash.c tests/test_der.c tests/test_pubkey.c
                    tests/test_x509.c tests/test_authenticode.c
-                   tests/test_catalog.c tests/test_trust.c tests/test_crl.c)
+                   tests/test_catalog.c tests/test_trust.c tests/test_crl.c
+                   tests/test_codesign.c)
     target_link_libraries(wgt_tests PRIVATE wgt_crypto_soft) # brings wgt_core
     wgt_warnings(wgt_tests)
     add_test(NAME unit COMMAND wgt_tests)

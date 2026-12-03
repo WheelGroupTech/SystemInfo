@@ -5,7 +5,8 @@ using namespace System.Security.Cryptography.Pkcs
 <#
 .SYNOPSIS
 Regenerates tests/data/fixtures.h: RSA and ECDSA test vectors, Authenticode-signed
-PE images, and catalogs, made with Windows' own signtool and makecat.
+PE images, and catalogs, made with Windows' own signtool and makecat, and
+Mach-O images with Apple code signatures.
 
 .DESCRIPTION
 Every key is created fresh in memory and thrown away; nothing is added to a
@@ -31,6 +32,11 @@ by .NET:
   ctl_roots   trust lists in the formats of Windows' authroot.stl and
   ctl_disallowed  disallowedcert.stl, encoded here and signed by
               rsa_chain's signer (makecat only makes catalogs).
+  macho_*     Mach-O images with code signatures built here (CodeDirectories,
+              SuperBlob, and a detached CMS signature from SignedCms, its
+              outer layers re-encoded with indefinite lengths as Apple's
+              are). macOS's codesign --verify accepts them, except those
+              with a timestamp, whose authority is not Apple's.
 
 signtool can only timestamp through a network service, so the timestamps
 are added afterwards: the signature is decoded with SignedCms, the
@@ -817,6 +823,248 @@ $crlOtherKey = New-Crl $inter $leafKey @(@{ Serial = $leaf; Time = $revBefore })
 $cdpKey = [RSA]::Create(2048)
 $cdpLeaf = New-Cert 'CN=SystemInfo Test CDP Signer, O=SystemInfo Tests' $cdpKey $inter $interKey ([HashAlgorithmName]::SHA256) -CodeSigning -Cdp @('http://crl.test/inter.crl')
 
+# ---- Mach-O code signatures ------------------------------------------------
+
+# Big- and little-endian fields. Hex literals with the top bit set are
+# negative Int32s in PowerShell, so 32-bit values are masked first.
+function BE32([int64] $v) { $v = $v -band 0xFFFFFFFFL; return , [byte[]](($v -shr 24), (($v -shr 16) -band 0xFF), (($v -shr 8) -band 0xFF), ($v -band 0xFF)) }
+function BE64([int64] $v) { return , [byte[]]((BE32 ($v -shr 32)) + (BE32 ($v -band 0xFFFFFFFFL))) }
+function LE32([int64] $v) { $v = $v -band 0xFFFFFFFFL; return , [byte[]](($v -band 0xFF), (($v -shr 8) -band 0xFF), (($v -shr 16) -band 0xFF), ($v -shr 24)) }
+function LE64([int64] $v) { return , [byte[]]((LE32 ($v -band 0xFFFFFFFFL)) + (LE32 ($v -shr 32))) }
+function Name16([string] $s) { $b = [byte[]]::new(16); [Text.Encoding]::ASCII.GetBytes($s).CopyTo($b, 0); return , $b }
+
+$machoPlist = [Text.Encoding]::UTF8.GetBytes("<?xml version=`"1.0`" encoding=`"UTF-8`"?>`n<plist version=`"1.0`">`n<dict>`n`t<key>CFBundleIdentifier</key>`n`t<string>org.systeminfo.test</string>`n</dict>`n</plist>`n")
+$machoEnt = [Text.Encoding]::UTF8.GetBytes("<?xml version=`"1.0`" encoding=`"UTF-8`"?>`n<plist version=`"1.0`">`n<dict>`n`t<key>com.apple.security.get-task-allow</key>`n`t<true/>`n</dict>`n</plist>`n")
+$machoCodeLimit = 0x2200 # __TEXT (two pages), then 0x200 bytes of __LINKEDIT before the signature
+
+# A 64-bit little-endian executable whose code signature takes sigSize
+# bytes at machoCodeLimit: __TEXT holds __text and __info_plist, and
+# __LINKEDIT runs from 0x2000 to the end of the signature. Returns the
+# bytes up to machoCodeLimit, which the signature covers.
+function New-MachO([uint32] $cputype, [uint32] $cpusubtype, [int] $sigSize, [int] $seed) {
+    $img = [byte[]]::new($machoCodeLimit)
+    $text = (LE32 0x19) + (LE32 232) + (Name16 '__TEXT') + (LE64 0x100000000) + (LE64 0x2000) +
+            (LE64 0) + (LE64 0x2000) + (LE32 5) + (LE32 5) + (LE32 2) + (LE32 0)
+    $text += (Name16 '__text') + (Name16 '__TEXT') + (LE64 0x100001000) + (LE64 0x100) +
+             (LE32 0x1000) + (LE32 4) + (LE32 0) + (LE32 0) + (LE32 0x80000400) + (LE32 0) + (LE32 0) + (LE32 0)
+    $text += (Name16 '__info_plist') + (Name16 '__TEXT') + (LE64 0x100001100) + (LE64 $machoPlist.Length) +
+             (LE32 0x1100) + (LE32 0) + (LE32 0) + (LE32 0) + (LE32 0) + (LE32 0) + (LE32 0) + (LE32 0)
+    $link = (LE32 0x19) + (LE32 72) + (Name16 '__LINKEDIT') + (LE64 0x100002000) + (LE64 0x4000) +
+            (LE64 0x2000) + (LE64 (0x200 + $sigSize)) + (LE32 1) + (LE32 1) + (LE32 0) + (LE32 0)
+    $sig = (LE32 0x1D) + (LE32 16) + (LE32 $machoCodeLimit) + (LE32 $sigSize)
+    $cmds = [byte[]]($text + $link + $sig)
+    $hdr = (LE32 0xFEEDFACF) + (LE32 $cputype) + (LE32 $cpusubtype) + (LE32 2) + (LE32 3) +
+           (LE32 $cmds.Length) + (LE32 0x00200085) + (LE32 0)
+    ([byte[]]$hdr).CopyTo($img, 0)
+    $cmds.CopyTo($img, 32)
+    for ($i = 0; $i -lt 0x100; $i++) { $img[0x1000 + $i] = [byte](($i * 13 + $seed) -band 0xFF) }
+    $machoPlist.CopyTo($img, 0x1100)
+    for ($i = 0; $i -lt 0x200; $i++) { $img[0x2000 + $i] = [byte](($i * 29 + 7 + $seed) -band 0xFF) }
+    return , $img
+}
+
+function Get-CsHash([int] $type, [byte[]] $data) {
+    switch ($type) {
+        1 { return , [SHA1]::HashData($data) }
+        2 { return , [SHA256]::HashData($data) }
+        3 { return , [byte[]]([SHA256]::HashData($data)[0..19]) }
+        4 { return , [SHA384]::HashData($data) }
+    }
+    throw "hash type $type"
+}
+
+# A CodeDirectory (version 0x20400) of hashType over code: 4 KiB pages up
+# to machoCodeLimit, and special slots 1..5 from special (a hashtable of
+# slot number to the bytes it binds; others are zero).
+function New-CodeDirectory([byte[]] $code, [int] $hashType, [uint32] $flags, [string] $ident, [string] $team, $special) {
+    $hs = (Get-CsHash $hashType ([byte[]]@())).Length
+    $nSpecial = 5
+    $pages = [Math]::Ceiling($machoCodeLimit / 4096)
+    $strings = [Text.Encoding]::ASCII.GetBytes("$ident`0")
+    $teamOff = 0
+    if ($team) { $teamOff = 88 + $strings.Length; $strings += [Text.Encoding]::ASCII.GetBytes("$team`0") }
+    $hashOff = 88 + $strings.Length + $nSpecial * $hs
+    $len = $hashOff + $pages * $hs
+    $ms = [IO.MemoryStream]::new()
+    $put = { param([byte[]] $b) $ms.Write($b, 0, $b.Length) }
+    & $put (BE32 0xFADE0C02); & $put (BE32 $len); & $put (BE32 0x20400); & $put (BE32 $flags)
+    & $put (BE32 $hashOff); & $put (BE32 88); & $put (BE32 $nSpecial); & $put (BE32 $pages)
+    & $put (BE32 $machoCodeLimit)
+    & $put ([byte[]]($hs, $hashType, 0, 12)); & $put (BE32 0)       # platform 0, 4 KiB pages, spare2
+    & $put (BE32 0); & $put (BE32 $teamOff); & $put (BE32 0); & $put (BE64 0) # scatter, team, spare3, codeLimit64
+    & $put (BE64 0); & $put (BE64 0x2000); & $put (BE64 1)                    # execSeg: main binary
+    & $put $strings
+    for ($k = $nSpecial; $k -ge 1; $k--) {
+        if ($special.ContainsKey($k)) { & $put (Get-CsHash $hashType $special[$k]) } else { & $put ([byte[]]::new($hs)) }
+    }
+    for ($i = 0; $i -lt $pages; $i++) {
+        $n = [Math]::Min(4096, $machoCodeLimit - $i * 4096)
+        & $put (Get-CsHash $hashType ([byte[]]$code[($i * 4096)..($i * 4096 + $n - 1)]))
+    }
+    $cd = $ms.ToArray()
+    if ($cd.Length -ne $len) { throw 'CodeDirectory length' }
+    return , $cd
+}
+
+function Read-Tlv([byte[]] $b, [int] $o) {
+    $l = [int]$b[$o + 1]; $h = 2
+    if ($l -band 0x80) { $n = $l -band 0x7F; $l = 0; for ($i = 0; $i -lt $n; $i++) { $l = $l * 256 + $b[$o + 2 + $i] }; $h = 2 + $n }
+    return @($h, $l)
+}
+
+# Re-encodes a ContentInfo's outer layers (it, its [0], the SignedData, and
+# the encapContentInfo) with indefinite lengths, as Apple's CMS encoder does.
+function ConvertTo-IndefiniteCms([byte[]] $der) {
+    $out = [Collections.Generic.List[byte]]::new()
+    $h, $l = Read-Tlv $der 0; $p = $h
+    $oh, $ol = Read-Tlv $der $p
+    $out.AddRange([byte[]](0x30, 0x80)); $out.AddRange([byte[]]$der[$p..($p + $oh + $ol - 1)]); $p += $oh + $ol
+    $xh, $xl = Read-Tlv $der $p; $p += $xh
+    $sh, $sl = Read-Tlv $der $p; $p += $sh; $end = $p + $sl
+    $out.AddRange([byte[]](0xA0, 0x80, 0x30, 0x80))
+    $k = 0
+    while ($p -lt $end) {
+        $ch, $cl = Read-Tlv $der $p
+        if ($k -eq 2) {
+            $out.AddRange([byte[]](0x30, 0x80))
+            $out.AddRange([byte[]]$der[($p + $ch)..($p + $ch + $cl - 1)])
+            $out.AddRange([byte[]](0, 0))
+        } else {
+            $out.AddRange([byte[]]$der[$p..($p + $ch + $cl - 1)])
+        }
+        $p += $ch + $cl; $k++
+    }
+    $out.AddRange([byte[]](0, 0, 0, 0, 0, 0))
+    return , $out.ToArray()
+}
+
+# Apple's hash-agility attributes over cds (hashtables of Type and Blob,
+# in hash type order): the cdhashes plist, and the SET of full hashes.
+# badV2 lists a wrong hash for the last CodeDirectory.
+function New-AgilityAttrs($cds, [switch] $BadV2) {
+    $plist = "<?xml version=`"1.0`" encoding=`"UTF-8`"?>`n<!DOCTYPE plist PUBLIC `"-//Apple//DTD PLIST 1.0//EN`" `"http://www.apple.com/DTDs/PropertyList-1.0.dtd`">`n<plist version=`"1.0`">`n<dict>`n`t<key>cdhashes</key>`n`t<array>`n"
+    $v2 = [AsnEncodedDataCollection]::new()
+    $i = 0
+    foreach ($c in $cds) {
+        $full = Get-CsHash $c.Type $c.Blob
+        $plist += "`t`t<data>`n`t`t$([Convert]::ToBase64String([byte[]]$full[0..19]))`n`t`t</data>`n"
+        if ($BadV2 -and $i -eq $cds.Count - 1) { $full = [byte[]]$full.Clone(); $full[0] = $full[0] -bxor 0xFF }
+        $w = New-Asn
+        [void]$w.PushSequence()
+        $w.WriteObjectIdentifier($(if ($c.Type -eq 1) { $oidSha1 } else { $oidSha256 }))
+        $w.WriteOctetString($full)
+        $w.PopSequence()
+        [void]$v2.Add([AsnEncodedData]::new('1.2.840.113635.100.9.2', $w.Encode()))
+        $i++
+    }
+    $plist += "`t</array>`n</dict>`n</plist>`n"
+    $w = New-Asn
+    $w.WriteOctetString([Text.Encoding]::UTF8.GetBytes($plist))
+    return @(
+        [CryptographicAttributeObject]::new([Oid]::new('1.2.840.113635.100.9.1'),
+            [AsnEncodedDataCollection]::new([AsnEncodedData]::new('1.2.840.113635.100.9.1', $w.Encode()))),
+        [CryptographicAttributeObject]::new([Oid]::new('1.2.840.113635.100.9.2'), $v2))
+}
+
+# A detached CMS signature over cd0 by signer (with chain), with the
+# agility attributes, a signingTime, and optionally an RFC 3161 token.
+function New-CodeSignatureCms([byte[]] $cd0, $cds, $signer, [X509Certificate2[]] $chain, $tsa, [switch] $Ber, [switch] $BadV2) {
+    $content = [ContentInfo]::new([Oid]::new('1.2.840.113549.1.7.1'), $cd0)
+    $cms = [SignedCms]::new($content, $true)
+    $s = [CmsSigner]::new($signer)
+    $s.DigestAlgorithm = [Oid]::new($oidSha256)
+    $s.IncludeOption = [X509IncludeOption]::EndCertOnly
+    foreach ($c in $chain) { [void]$s.Certificates.Add([X509Certificate2]::new($c.RawData)) }
+    [void]$s.SignedAttributes.Add([Pkcs9SigningTime]::new($tsTime.UtcDateTime))
+    foreach ($a in (New-AgilityAttrs $cds -BadV2:$BadV2)) { [void]$s.SignedAttributes.Add($a) }
+    $cms.ComputeSignature($s, $true)
+    if ($tsa) {
+        $token = New-Rfc3161Token $cms.SignerInfos[0].GetSignature() $tsa $tsTime
+        $cms.SignerInfos[0].AddUnsignedAttribute([AsnEncodedData]::new('1.2.840.113549.1.9.16.2.14', $token))
+    }
+    $der = $cms.Encode()
+    if ($Ber) { return , (ConvertTo-IndefiniteCms $der) }
+    return , $der
+}
+
+# A SuperBlob of blobs (slot number to blob, in slot order).
+function New-SuperBlob($blobs) {
+    $slots = @($blobs.Keys | Sort-Object)
+    $off = 12 + 8 * $slots.Count
+    $index = [byte[]]@(); $body = [byte[]]@()
+    foreach ($k in $slots) {
+        $index += (BE32 $k) + (BE32 ($off + $body.Length))
+        $body += $blobs[$k]
+    }
+    return , [byte[]]((BE32 0xFADE0CC0) + (BE32 ($off + $body.Length)) + (BE32 $slots.Count) + $index + $body)
+}
+
+function Get-BlobWrapper([byte[]] $b) { return , [byte[]]((BE32 0xFADE0B01) + (BE32 (8 + $b.Length)) + $b) }
+
+# A signed thin Mach-O: hashTypes (slot 0 first), flags, and the signer
+# ($null for ad hoc, whose CMS blob is empty). Built twice: the signature's
+# size is in the load commands, which the first page's hash covers.
+function New-SignedMachO([uint32] $cputype, [uint32] $cpusubtype, [int] $seed, [int[]] $hashTypes,
+                         [uint32] $flags, [string] $team, $signer, [X509Certificate2[]] $chain, $tsa,
+                         [switch] $Ber, [switch] $BadV2) {
+    $reqs = [byte[]]((BE32 0xFADE0C01) + (BE32 12) + (BE32 0))
+    $ent = [byte[]]((BE32 0xFADE7171) + (BE32 (8 + $machoEnt.Length)) + $machoEnt)
+    $size = 0x4000
+    for ($pass = 0; $pass -lt 2; $pass++) {
+        $code = New-MachO $cputype $cpusubtype $size $seed
+        $special = @{ 1 = $machoPlist; 2 = $reqs; 5 = $ent }
+        $cds = @()
+        foreach ($t in $hashTypes) {
+            $cds += @{ Type = $t; Blob = (New-CodeDirectory $code $t $flags 'org.systeminfo.test' $team $special) }
+        }
+        $blobs = @{ 0 = $cds[0].Blob; 2 = $reqs; 5 = $ent }
+        for ($i = 1; $i -lt $cds.Count; $i++) { $blobs[0x1000 + $i - 1] = $cds[$i].Blob }
+        if ($signer) {
+            $sorted = @($cds | Sort-Object { $_.Type })
+            $blobs[0x10000] = Get-BlobWrapper (New-CodeSignatureCms $cds[0].Blob $sorted $signer $chain $tsa -Ber:$Ber -BadV2:$BadV2)
+        } else {
+            $blobs[0x10000] = Get-BlobWrapper ([byte[]]@())
+        }
+        $sb = New-SuperBlob $blobs
+        if ($pass -eq 0) { $size = ($sb.Length + 64 + 15) -band -16; continue }
+        if ($sb.Length -gt $size) { throw 'code signature grew' }
+        $full = [byte[]]::new($machoCodeLimit + $size)
+        $code.CopyTo($full, 0)
+        $sb.CopyTo($full, $machoCodeLimit)
+        return @{ Image = $full; Cds = $cds }
+    }
+}
+
+# A signer for Mach-O images: a code-signing leaf under the intermediate
+# whose organizational unit is its team identifier, as Apple's are.
+$macKey = [RSA]::Create(2048)
+$macLeaf = New-Cert 'CN=SystemInfo Mac Signer, OU=SYSINFOT01, O=SystemInfo Tests' $macKey $inter $interKey ([HashAlgorithmName]::SHA256) -CodeSigning
+$macLeaf = [RSACertificateExtensions]::CopyWithPrivateKey($macLeaf, $macKey)
+$macTeam = 'SYSINFOT01'
+$cpuX64 = 0x01000007; $cpuArm64 = 0x0100000C
+
+# signed: SHA-1 and SHA-256 CodeDirectories, timestamped, BER as Apple writes it.
+$macSigned = New-SignedMachO $cpuX64 3 1 @(1, 2) 0x10000 $macTeam $macLeaf @($inter, $root) $tsa -Ber
+# agility_bad: as signed, but the SET attribute misstates the SHA-256 cdhash.
+$macAgility = New-SignedMachO $cpuX64 3 2 @(1, 2) 0x10000 $macTeam $macLeaf @($inter, $root) $tsa -Ber -BadV2
+# expires: SHA-256 only, DER, no timestamp, CS_FORCE_EXPIRATION.
+$macExpires = New-SignedMachO $cpuX64 3 3 @(2) 0x400 $macTeam $macLeaf @($inter, $root) $null
+# fat: x86_64 and arm64 slices signed without a timestamp (codesign
+# rejects a universal file that mixes signed and ad hoc slices).
+$fatX64 = New-SignedMachO $cpuX64 3 4 @(2) 0 $macTeam $macLeaf @($inter, $root) $null
+$fatArm = New-SignedMachO $cpuArm64 0 5 @(2) 0 $macTeam $macLeaf @($inter, $root) $null
+# adhoc: arm64, ad hoc, with an empty CMS blob.
+$macAdhoc = New-SignedMachO $cpuArm64 0 6 @(2) 0x2 $null $null @() $null
+$fatAlign = 0x1000
+$fatOff0 = $fatAlign
+$fatOff1 = $fatOff0 + (([int]$fatX64.Image.Length + $fatAlign - 1) -band -$fatAlign)
+$macFat = [byte[]]::new($fatOff1 + $fatArm.Image.Length)
+([byte[]]((BE32 0xCAFEBABE) + (BE32 2) +
+    (BE32 $cpuX64) + (BE32 3) + (BE32 $fatOff0) + (BE32 $fatX64.Image.Length) + (BE32 12) +
+    (BE32 $cpuArm64) + (BE32 0) + (BE32 $fatOff1) + (BE32 $fatArm.Image.Length) + (BE32 12))).CopyTo($macFat, 0)
+$fatX64.Image.CopyTo($macFat, $fatOff0)
+$fatArm.Image.CopyTo($macFat, $fatOff1)
+
 # ---- Catalogs --------------------------------------------------------------
 
 # An unsigned image whose size is not a multiple of 8, so that its catalog
@@ -972,6 +1220,31 @@ Emit '/* A code-signing leaf under k_cert_inter whose cRLDistributionPoints name
 Emit '   http://crl.test/inter.crl. */'
 Emit-Bytes 'k_cert_cdp_leaf' $cdpLeaf.RawData
 
+Emit '/* Mach-O images (cpu x86_64 unless named) whose code covers FX_MACHO_CODE_LIMIT'
+Emit '   bytes: 4 KiB pages, an embedded Info.plist, empty requirements, and'
+Emit '   entitlements, identifier "org.systeminfo.test", team FX_MACHO_TEAM, signed'
+Emit '   by k_cert_mac_leaf (OU FX_MACHO_TEAM) under k_cert_inter and k_cert_root.'
+Emit '   signed: SHA-1 CodeDirectory in slot 0 and SHA-256 in 0x1000, both cdhash'
+Emit '   attributes, timestamped at FX_TS_TIME by k_cert_tsa, CMS with indefinite'
+Emit '   lengths. agility_bad: the same, but the SET attribute misstates the SHA-256'
+Emit '   cdhash. expires: SHA-256 only, DER, no timestamp, CS_FORCE_EXPIRATION.'
+Emit '   fat: slices x86_64 and arm64, each as expires without the flag. adhoc:'
+Emit '   arm64, ad hoc, SHA-256 only, with an empty CMS blob. */'
+Emit "#define FX_MACHO_CODE_LIMIT $($machoCodeLimit)u"
+Emit "#define FX_MACHO_TEAM `"$macTeam`""
+Emit "#define FX_MACHO_FAT_OFF0 $($fatOff0)u"
+Emit "#define FX_MACHO_FAT_SIZE0 $($fatX64.Image.Length)u"
+Emit "#define FX_MACHO_FAT_OFF1 $($fatOff1)u"
+Emit "#define FX_MACHO_FAT_SIZE1 $($fatArm.Image.Length)u"
+Emit "#define FX_MAC_LEAF_NOT_AFTER $([DateTimeOffset]::new($macLeaf.NotAfter.ToUniversalTime()).ToUnixTimeSeconds())LL"
+Emit-Bytes 'k_macho_signed' $macSigned.Image
+Emit-Bytes 'k_macho_signed_cdhash' (Get-CsHash 2 $macSigned.Cds[1].Blob)
+Emit-Bytes 'k_macho_agility_bad' $macAgility.Image
+Emit-Bytes 'k_macho_expires' $macExpires.Image
+Emit-Bytes 'k_macho_fat' $macFat
+Emit-Bytes 'k_macho_adhoc' $macAdhoc.Image
+Emit-Bytes 'k_cert_mac_leaf' $macLeaf.RawData
+
 Remove-Item -Recurse -Force $work
 
 # The same images and certificates seed the fuzz corpora.
@@ -1002,6 +1275,10 @@ $seeds = @{
     'crl/root_tsa.crl'           = $crlRootTsa
     'crl/idp_names.crl'          = $crlIdpNames
     'crl/entry_issuer.crl'       = $crlEntryIssuer
+    'codesign/signed.bin'        = $macSigned.Image
+    'codesign/expires.bin'       = $macExpires.Image
+    'codesign/fat.bin'           = $macFat
+    'codesign/adhoc.bin'         = $macAdhoc.Image
     'crl/delta_crit.crl'         = (New-Crl $inter $interKey @(@{ Serial = $leaf; Time = $revBefore; Reason = 0 }) $crlThis $crlNext -Delta -UnknownCrit -Idp @{ OnlyUser = $true; Reasons = $true })
 }
 foreach ($s in $seeds.GetEnumerator()) {

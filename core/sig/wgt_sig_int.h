@@ -1,7 +1,8 @@
 /* SPDX-License-Identifier: MIT OR GPL-2.0-only */
 /*
- * wgt_sig_int.h - CMS signature checks shared by wgt_authenticode.c and
- * wgt_catalog.c. Internal to core/sig; not part of the API.
+ * wgt_sig_int.h - CMS signature checks shared by wgt_authenticode.c,
+ * wgt_catalog.c, wgt_ctl.c, and wgt_codesign.c. Internal to core/sig; not
+ * part of the API.
  */
 #ifndef WGT_SIG_INT_H
 #define WGT_SIG_INT_H
@@ -38,6 +39,22 @@ bool wgt_sig_params_ok(const wgt_alloc *a, const wgt_ac_params *p);
 wgt_status wgt_sig_check(const wgt_alloc *a, const wgt_ac_params *p, wgt_span ci,
                          const uint8_t *type, size_t type_len, const uint8_t *purpose,
                          size_t purpose_len, wgt_ac_sig *out);
+
+/*
+ * As wgt_sig_check, for a signature as Apple's code signing makes them:
+ * a SignedData of id-data whose content is detached (content, which the
+ * messageDigest must cover whole), whose outer layers may have indefinite
+ * lengths, and whose timestamp is an RFC 3161 token in the
+ * id-aa-timeStampToken attribute. Validity is judged at the timestamp's
+ * time when it verifies, else at p->now. *signed_attrs gets the contents
+ * of the signer's signed attributes (a view into ci; empty when there
+ * are none) for the caller's own attributes, and *signer_cert the
+ * signer's certificate (empty when none was found). Returns out->status.
+ */
+wgt_status wgt_sig_check_detached(const wgt_alloc *a, const wgt_ac_params *p, wgt_span ci,
+                                  wgt_span content, const uint8_t *purpose, size_t purpose_len,
+                                  wgt_ac_sig *out, wgt_span *signed_attrs,
+                                  wgt_span *signer_cert);
 
 WGT_END_DECLS
 

@@ -48,5 +48,6 @@ void test_authenticode(void);
 void test_catalog(void);
 void test_policy(void);
 void test_crl(void);
+void test_codesign(void);
 
 #endif /* WGT_TEST_H */

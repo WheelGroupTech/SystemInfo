@@ -9,8 +9,11 @@ ECDSA signature, the certificate chain up to a trusted root, the
 restrictions Microsoft's root program places on that root, the extended key
 usage of each certificate, distrusted certificates, revocation against the
 CRLs at hand, the timestamp, validity periods, and nested signatures (see
-[Signatures](#signatures)).
-Mach-O code signatures and ELF signature schemes come next.
+[Signatures](#signatures)). It also checks the code signatures of Mach-O
+files as macOS does: every page of code, the components they bind, the
+signer and its chain to Apple's roots, and the timestamp (see
+[Mach-O code signatures](#mach-o-code-signatures)).
+ELF signature schemes come next.
 
 All analysis code is portable C11 in one common core that compiles unchanged
 in user space and in kernel space.
@@ -34,9 +37,11 @@ include/wgt/              Core public headers
   wgt_trust.h             Trust anchors, their restrictions, and distrusted certificates
   wgt_crl.h               Certificate revocation lists and the revocation source contract
   wgt_pe.h                PE image layout (checksum, certificate table, sections)
+  wgt_macho.h             Mach-O load commands (segments, code signature)
   wgt_authenticode.h      Embedded Authenticode signature checks
   wgt_catalog.h           Windows catalog files (.cat)
   wgt_ctl.h               Certificate trust lists (catalogs, authroot.stl, disallowedcert.stl)
+  wgt_codesign.h          Apple code signatures embedded in Mach-O images
 core/                     Portable, OS-free, kernel-safe C (list in core/sources.cmake)
 crypto/                   Hash and signature providers (list in crypto/sources.cmake)
   soft/                   Portable MD5, SHA-1, SHA-2, RSA (PKCS#1 v1.5, PSS) and ECDSA verification, same rules as core/
@@ -54,7 +59,7 @@ scripts/                  Developer scripts (remote macOS build over SSH)
 
 Planned: `pal/win-km`, `pal/linux-km`, `pal/netbsd-km`, ... (kernel PALs);
 more `crypto/` providers (CNG, Linux kernel crypto, CommonCrypto);
-`core/elf`, `core/macho` parsers.
+a `core/elf` parser.
 
 ## Rules for core/
 
@@ -126,17 +131,20 @@ executable:
 ```
 
 - `-a` also reports unrecognised files; `-x` stays on one filesystem (Unix);
-  `-s` checks the Authenticode signatures of PE files (see
-  [Signatures](#signatures); this reads every PE file in full).
+  `-s` checks the Authenticode signatures of PE files and the code
+  signatures of Mach-O files (see [Signatures](#signatures); this reads
+  every PE file, and each Mach-O file's signed code, in full).
 - With `-s`, the certificates in the Windows Root and AuthRoot stores are
   trusted, with the restrictions their store properties hold (see
   [Root program restrictions](#root-program-restrictions)); the CA store's
   certificates complete chains that leave an intermediate out; and the
   Disallowed store and Windows Update's disallowed-certificate list are
   distrusted. `-t FILE` also trusts the certificates in a PEM or DER file
-  (repeatable), and `-T` leaves the system's stores out. There are no such
-  stores for Authenticode on other systems, so there roots come from `-t`
-  only.
+  (repeatable), and `-T` leaves the system's stores out. On macOS the
+  system's trusted roots (`SecTrustCopyAnchorCertificates`, without the
+  trust settings users or administrators add) are trusted instead. Other
+  systems have no such store for code signing, so there roots come from
+  `-t` only.
 - `-A FILE` applies one of Microsoft's lists (repeatable): `authroot.stl`
   gives the trusted roots it names its restrictions, and
   `disallowedcert.stl` names certificates never to trust. Its signature is
@@ -163,7 +171,7 @@ executable:
   `i386`, ...). The top-level `machine` is the first slice and `subtype` is
   the slice count. A slice that runs past the end of the file has
   `"flags":["truncated"]`; an unreadable table entry ends the list and sets
-  `slices_error`.
+  `slices_error`. With `-s`, each slice has its own `codesign` object.
 - Symbolic links, junctions, and reparse points are not followed inside a
   walk; a symlink named on the command line is resolved.
 - Paths that are not valid UTF-8 are written with U+FFFD plus an exact
@@ -503,6 +511,79 @@ an embedded signature were also checked with `Get-AuthenticodeSignature`:
 
 A sample of 60 of the 219 files with an embedded signature that is not
 trusted or not valid also showed `Valid` with type `Catalog`.
+
+### Mach-O code signatures
+
+With `-s`, each Mach-O image (a thin file, or each slice of a universal
+one) gets a `codesign` object, checked the way `codesign --verify` checks
+it:
+
+```json
+{"path":"/Applications/CMake.app/Contents/MacOS/CMake",...,"slices":[{"arch":"x86_64",...,"codesign":{"signed":true,"adhoc":false,"identifier":"org.cmake.cmake","team":"W38PE5Y733","cdhash":"3dbf3a7f4cf2afdc93a16e673a75990548fa983a","hash":"sha256","cds":1,"cd_version":132352,"cd_flags":65536,"runtime":true,"code_limit":15893248,"pages_ok":true,"slots_ok":true,"info_plist_ok":true,"resources_ok":true,"signer_alg":"sha256","content_ok":true,"agility_ok":true,"signer_ok":true,"signer":"Developer ID Application: Kitware Inc. (W38PE5Y733)",...,"root":"Apple Root CA","trusted":true,"valid":true,"valid_at":"timestamp","timestamp":{"kind":"rfc3161",...,"signer":"Timestamp Signer ST02",...},"signer_team":"W38PE5Y733","verified":true}},...]}
+```
+
+- A signature holds one or more CodeDirectories (`cds`; Apple adds a
+  SHA-256 one beside SHA-1 for old systems). Each is checked for
+  integrity, and the strongest (`hash`) is used for the rest. `cdhash` is
+  its hash, cut to 20 bytes as `codesign -d` shows it; `identifier`,
+  `team`, `cd_flags` (`runtime` for the hardened runtime), and `platform`
+  (Apple's own binaries) come from it.
+- `pages_ok`: every page of the image up to `code_limit` hashes to its
+  slot (`bad_page` is the first that does not). `slots_ok`: the
+  requirements, entitlements, and launch constraints carried in the
+  signature match the slots that bind them (`bad_slots` names the others).
+- `info_plist_ok` and `resources_ok`: a bundle's `Info.plist` and
+  `_CodeSignature/CodeResources` match their slots, for executables in
+  `X.app/Contents/MacOS`, `X.framework/Versions/A`, or a directory that
+  holds an `Info.plist` (a shallow bundle). A bundle's main executable
+  seals the bundle's `Info.plist` even when it embeds one too, and a
+  helper tool beside it seals its embedded one; which one an executable is
+  would take the bundle's `CFBundleExecutable`, so either may match. An
+  embedded `Info.plist` (a `__TEXT,__info_plist` section) is checked by
+  itself. The files `CodeResources` lists are not checked yet.
+- `content_ok`: the CMS signature's `messageDigest` covers the first
+  CodeDirectory. `agility_ok`: the hashes of every CodeDirectory that the
+  signer lists in Apple's hash-agility attributes match, so a weaker
+  CodeDirectory cannot be put in place of the one signed. The signer,
+  chain, `trusted`, and `timestamp` fields are as for Authenticode, with
+  Apple's RFC 3161 attribute for the timestamp.
+- `valid` is judged at the timestamp's time when one verifies, else now.
+  macOS accepts a signature whose certificates have expired since when it
+  has no timestamp, unless its CodeDirectory has the force-expiration
+  flag; `"expiry_allowed":true` marks those.
+- `signer_team` is the signer certificate's organizational unit, which
+  for Developer ID is the team identifier; `team_differs` flags a
+  CodeDirectory that names another team. Apple's own Software Signing
+  certificate has `Apple Software` there while some of its signatures name
+  team `59GAB85EFG`, so this does not count against a signature.
+- `adhoc`: no signer, only the CodeDirectories (the `cdhash` is the
+  identity), as the linker signs arm64 binaries by default.
+- `verified`: the pages, slots, and bundle files match, and, unless ad
+  hoc, `content_ok`, `agility_ok`, `signer_ok`, `chain_ok`, `trusted` (when
+  roots are trusted), and `valid` or `expiry_allowed` hold. Code
+  requirements, including the designated requirement, are not evaluated.
+
+On macOS 15.8.3 on an Intel Mac mini, a release build checked `/bin`,
+`/usr/bin`, `/usr/sbin`, `/usr/libexec`, `/System/Applications`,
+`/Applications` (with Xcode), and `/System/Library/Frameworks` in four and
+a half minutes: 10,721 Mach-O images in 5,525 files, of which 10,640 are
+signed (17 ad hoc) and all verify. Every signer chains to Apple Root CA.
+`codesign -v --all-architectures` agrees on a random sample of 300 of the
+files, and on the 2 files not verified: universal files whose x86_64 slice
+is not signed at all. Along the way:
+
+- Apple's own binaries (7,129 images signed by Software Signing, and 364
+  Mac App Store ones signed by Apple Mac OS Application Signing) have no
+  timestamp, and their certificates expired in August and October 2026.
+  macOS runs them anyway, as described above.
+- All 2,762 Developer ID signatures carry an Apple timestamp that
+  verifies, so they stay valid after their certificates expire.
+- A universal static library (`.a`) has ar archives for slices; they are
+  not Mach-O images and get no `codesign` object.
+- `codesign` rejects a universal file whose slices mix signed and ad hoc
+  signatures ("invalid or unsupported format for signature"), and
+  timestamps from authorities other than Apple's. The test images are
+  built to its rules, except the timestamped ones.
 
 ## Status
 
