@@ -19,4 +19,5 @@ set(WGT_CORE_SOURCES
     sig/wgt_catalog.c
     sig/wgt_ctl.c
     sig/wgt_codesign.c
+    sig/wgt_modsig.c
 )

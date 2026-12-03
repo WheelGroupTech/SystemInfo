@@ -48,7 +48,7 @@ if(WGT_BUILD_TOOLS)
     endif()
     add_executable(wgtscan tools/wgtscan/main.c tools/wgtscan/roots.c tools/wgtscan/catalogs.c
                    tools/wgtscan/links.c tools/wgtscan/distrust.c tools/wgtscan/pem.c
-                   tools/wgtscan/revocation.c
+                   tools/wgtscan/revocation.c tools/wgtscan/decompress.c
                    ${WGTSCAN_OS})
     target_link_libraries(wgtscan PRIVATE wgt_pal wgt_crypto_soft)
     if(WIN32)
@@ -56,11 +56,32 @@ if(WGT_BUILD_TOOLS)
     elseif(APPLE)
         target_link_libraries(wgtscan PRIVATE "-framework Security" "-framework CoreFoundation")
     endif()
+    # Compressed kernel modules (.ko.xz, .ko.zst, .ko.gz), with whichever of
+    # the system's libraries are there. Only the tool links them, never core.
+    if(NOT WIN32)
+        find_package(LibLZMA QUIET)
+        find_package(ZLIB QUIET)
+        find_path(WGT_ZSTD_INCLUDE_DIR zstd.h)
+        find_library(WGT_ZSTD_LIBRARY zstd)
+        if(LIBLZMA_FOUND)
+            target_compile_definitions(wgtscan PRIVATE WGTSCAN_HAVE_LZMA)
+            target_link_libraries(wgtscan PRIVATE LibLZMA::LibLZMA)
+        endif()
+        if(ZLIB_FOUND)
+            target_compile_definitions(wgtscan PRIVATE WGTSCAN_HAVE_ZLIB)
+            target_link_libraries(wgtscan PRIVATE ZLIB::ZLIB)
+        endif()
+        if(WGT_ZSTD_INCLUDE_DIR AND WGT_ZSTD_LIBRARY)
+            target_compile_definitions(wgtscan PRIVATE WGTSCAN_HAVE_ZSTD)
+            target_include_directories(wgtscan PRIVATE ${WGT_ZSTD_INCLUDE_DIR})
+            target_link_libraries(wgtscan PRIVATE ${WGT_ZSTD_LIBRARY})
+        endif()
+    endif()
     wgt_warnings(wgtscan)
 endif()
 
 # fuzz/fuzz_<name>.c for each name.
-set(WGT_FUZZ_TARGETS detect authenticode x509 catalog ctl crl codesign)
+set(WGT_FUZZ_TARGETS detect authenticode x509 catalog ctl crl codesign modsig)
 
 # ---- Tests ----------------------------------------------------------------
 if(WGT_BUILD_TESTS)
@@ -69,7 +90,7 @@ if(WGT_BUILD_TESTS)
                    tests/test_hash.c tests/test_der.c tests/test_pubkey.c
                    tests/test_x509.c tests/test_authenticode.c
                    tests/test_catalog.c tests/test_trust.c tests/test_crl.c
-                   tests/test_codesign.c)
+                   tests/test_codesign.c tests/test_modsig.c)
     target_link_libraries(wgt_tests PRIVATE wgt_crypto_soft) # brings wgt_core
     wgt_warnings(wgt_tests)
     add_test(NAME unit COMMAND wgt_tests)

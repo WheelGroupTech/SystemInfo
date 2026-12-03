@@ -5,8 +5,8 @@ using namespace System.Security.Cryptography.Pkcs
 <#
 .SYNOPSIS
 Regenerates tests/data/fixtures.h: RSA and ECDSA test vectors, Authenticode-signed
-PE images, and catalogs, made with Windows' own signtool and makecat, and
-Mach-O images with Apple code signatures.
+PE images, and catalogs, made with Windows' own signtool and makecat,
+Mach-O images with Apple code signatures, and signed Linux kernel modules.
 
 .DESCRIPTION
 Every key is created fresh in memory and thrown away; nothing is added to a
@@ -37,6 +37,10 @@ by .NET:
               outer layers re-encoded with indefinite lengths as Apple's
               are). macOS's codesign --verify accepts them, except those
               with a timestamp, whose authority is not Apple's.
+  mod_*       stand-ins for Linux kernel modules with signatures appended
+              as scripts/sign-file appends them, the SignedData from
+              SignedCms (which, like OpenSSL for sign-file, leaves out
+              signed attributes when asked for none).
 
 signtool can only timestamp through a network service, so the timestamps
 are added afterwards: the signature is decoded with SignedCms, the
@@ -1065,6 +1069,65 @@ $macFat = [byte[]]::new($fatOff1 + $fatArm.Image.Length)
 $fatX64.Image.CopyTo($macFat, $fatOff0)
 $fatArm.Image.CopyTo($macFat, $fatOff1)
 
+# ---- Linux kernel module signatures ----------------------------------------
+
+# A stand-in for a kernel module: an x86_64 ELF relocatable header, then
+# bytes from seed, then extra (a key certificate, for fuzz seeds), then
+# modinfo-style strings.
+function New-Module([int] $seed, [byte[]] $extra = @()) {
+    $hdr = [byte[]]::new(64)
+    ([byte[]](0x7F, 0x45, 0x4C, 0x46, 2, 1, 1, 0)).CopyTo($hdr, 0)
+    $hdr[16] = 1    # e_type ET_REL
+    $hdr[18] = 62   # e_machine EM_X86_64
+    $hdr[20] = 1    # e_version
+    $hdr[52] = 64   # e_ehsize
+    $hdr[58] = 64   # e_shentsize
+    $body = [byte[]]::new(3000)
+    [Random]::new($seed).NextBytes($body)
+    $info = [Text.Encoding]::ASCII.GetBytes("name=wgt_test`0vermagic=6.8.0 SMP mod_unload`0")
+    return , [byte[]]($hdr + $body + $extra + $info)
+}
+
+# Appends a signature as scripts/sign-file does: a detached SignedData of
+# id-data over the module, then struct module_signature (id_type PKCS#7,
+# sig_len big-endian), then the marker. sign-file asks OpenSSL for no
+# signed attributes and no certificates; -Attrs and -Include depart from it.
+function Add-ModuleSignature([byte[]] $module, $signer, [string] $sid, [string] $hashOid,
+                             [X509IncludeOption] $Include = 'None', [switch] $Attrs) {
+    $cms = [SignedCms]::new([ContentInfo]::new([Oid]::new('1.2.840.113549.1.7.1'), $module), $true)
+    $s = [CmsSigner]::new([SubjectIdentifierType]$sid, $signer)
+    $s.IncludeOption = $Include
+    $s.DigestAlgorithm = [Oid]::new($hashOid)
+    if ($Attrs) { [void]$s.SignedAttributes.Add([Pkcs9SigningTime]::new($tsTime.UtcDateTime)) }
+    $cms.ComputeSignature($s, $true)
+    $sig = $cms.Encode()
+    $marker = [Text.Encoding]::ASCII.GetBytes("~Module signature appended~`n")
+    return , [byte[]]($module + $sig + [byte[]](0, 0, 2, 0, 0, 0, 0, 0) + (BE32 $sig.Length) + $marker)
+}
+
+$oidSha384 = '2.16.840.1.101.3.4.2.2'
+$oidSha512 = '2.16.840.1.101.3.4.2.3'
+# Keys made as the kernel's certs/default_x509.genkey makes its own: self-signed,
+# with a subject key identifier; and a CA with a signer under it.
+$modRsaKey = [RSA]::Create(2048)
+$modRsa = New-Cert 'CN=SystemInfo Test Module Key, O=SystemInfo Tests' $modRsaKey $null $null ([HashAlgorithmName]::SHA256)
+$modEcKey = [ECDsa]::Create([ECCurve+NamedCurves]::nistP384)
+$modEc = New-Cert 'CN=SystemInfo Test Module EC Key, O=SystemInfo Tests' $modEcKey $null $null ([HashAlgorithmName]::SHA384)
+$modCaKey = [RSA]::Create(3072)
+$modCa = New-Cert 'CN=SystemInfo Test Module CA, O=SystemInfo Tests' $modCaKey $null $null ([HashAlgorithmName]::SHA256) -Ca
+$modLeafKey = [RSA]::Create(2048)
+$modLeaf = New-Cert 'CN=SystemInfo Test Module Signer, O=SystemInfo Tests' $modLeafKey $modCa $modCaKey ([HashAlgorithmName]::SHA256)
+$modLeaf = [RSACertificateExtensions]::CopyWithPrivateKey($modLeaf, $modLeafKey)
+
+# rsa: SHA-512, named by issuer and serial, as Ubuntu's are.
+$modRsaImage = Add-ModuleSignature (New-Module 1) $modRsa 'IssuerAndSerialNumber' $oidSha512
+# ec: ECDSA P-384 with SHA-384, named by subject key identifier (sign-file -k).
+$modEcImage = Add-ModuleSignature (New-Module 2) $modEc 'SubjectKeyIdentifier' $oidSha384
+# chain: SHA-256 by the signer under the CA, carrying the signer's certificate.
+$modChainImage = Add-ModuleSignature (New-Module 3) $modLeaf 'IssuerAndSerialNumber' $oidSha256 -Include EndCertOnly
+# attrs: as rsa, with SHA-256 and a signingTime attribute, which the kernel refuses.
+$modAttrsImage = Add-ModuleSignature (New-Module 4) $modRsa 'IssuerAndSerialNumber' $oidSha256 -Attrs
+
 # ---- Catalogs --------------------------------------------------------------
 
 # An unsigned image whose size is not a multiple of 8, so that its catalog
@@ -1244,6 +1307,23 @@ Emit-Bytes 'k_macho_expires' $macExpires.Image
 Emit-Bytes 'k_macho_fat' $macFat
 Emit-Bytes 'k_macho_adhoc' $macAdhoc.Image
 Emit-Bytes 'k_cert_mac_leaf' $macLeaf.RawData
+Emit ''
+Emit '/* Kernel modules (an ELF header and FX_MOD_LEN bytes in all) with signatures'
+Emit '   appended as scripts/sign-file appends them: no signed attributes, no'
+Emit '   certificates. rsa: SHA-512 by k_cert_mod_rsa, named by issuer and serial.'
+Emit '   ec: ECDSA P-384, SHA-384, by k_cert_mod_ec, named by subject key'
+Emit '   identifier. chain: SHA-256 by k_cert_mod_leaf, which it carries, issued by'
+Emit '   k_cert_mod_ca. attrs: SHA-256 by k_cert_mod_rsa with a signingTime signed'
+Emit '   attribute. Every certificate is valid from FX_CERT_NOT_BEFORE. */'
+Emit "#define FX_MOD_LEN $((New-Module 1).Length)u"
+Emit-Bytes 'k_mod_rsa' $modRsaImage
+Emit-Bytes 'k_mod_ec' $modEcImage
+Emit-Bytes 'k_mod_chain' $modChainImage
+Emit-Bytes 'k_mod_attrs' $modAttrsImage
+Emit-Bytes 'k_cert_mod_rsa' $modRsa.RawData
+Emit-Bytes 'k_cert_mod_ec' $modEc.RawData
+Emit-Bytes 'k_cert_mod_ca' $modCa.RawData
+Emit-Bytes 'k_cert_mod_leaf' $modLeaf.RawData
 
 Remove-Item -Recurse -Force $work
 
@@ -1279,6 +1359,12 @@ $seeds = @{
     'codesign/expires.bin'       = $macExpires.Image
     'codesign/fat.bin'           = $macFat
     'codesign/adhoc.bin'         = $macAdhoc.Image
+    # Each module carries the key that vouches for it inside its body, where
+    # the fuzz target finds its keys.
+    'modsig/rsa.bin'             = (Add-ModuleSignature (New-Module 1 $modRsa.RawData) $modRsa 'IssuerAndSerialNumber' $oidSha512)
+    'modsig/ec.bin'              = (Add-ModuleSignature (New-Module 2 $modEc.RawData) $modEc 'SubjectKeyIdentifier' $oidSha384)
+    'modsig/chain.bin'           = (Add-ModuleSignature (New-Module 3 $modCa.RawData) $modLeaf 'IssuerAndSerialNumber' $oidSha256 -Include EndCertOnly)
+    'modsig/attrs.bin'           = $modAttrsImage
     'crl/delta_crit.crl'         = (New-Crl $inter $interKey @(@{ Serial = $leaf; Time = $revBefore; Reason = 0 }) $crlThis $crlNext -Delta -UnknownCrit -Idp @{ OnlyUser = $true; Reasons = $true })
 }
 foreach ($s in $seeds.GetEnumerator()) {

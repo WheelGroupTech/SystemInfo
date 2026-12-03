@@ -52,6 +52,7 @@ static const struct {
     { "policy", test_policy },
     { "crl", test_crl },
     { "codesign", test_codesign },
+    { "modsig", test_modsig },
 };
 
 /* Runs every test, or only those named on the command line. */

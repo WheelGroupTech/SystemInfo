@@ -63,3 +63,11 @@ jobs:
         run: |
           cp -r fuzz/corpus/codesign corpus-codesign
           ./build/fuzz/fuzz_codesign -max_total_time=60 -max_len=40000 corpus-codesign
+      - name: Fuzz wgt_crl_parse and wgt_crl_status for 1 minute
+        run: |
+          cp -r fuzz/corpus/crl corpus-crl
+          ./build/fuzz/fuzz_crl -max_total_time=60 -max_len=8192 corpus-crl
+      - name: Fuzz wgt_modsig_check for 1 minute
+        run: |
+          cp -r fuzz/corpus/modsig corpus-modsig
+          ./build/fuzz/fuzz_modsig -max_total_time=60 -max_len=8192 corpus-modsig

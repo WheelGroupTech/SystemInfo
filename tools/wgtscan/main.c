@@ -2,8 +2,8 @@
 /*
  * wgtscan - find executable files and report their formats as JSON lines.
  *
- *   wgtscan [-a] [-s [-T] [-t FILE]... [-A FILE]... [-R PATH]... [-C] [-c PATH]...] [-x]
- *           PATH...
+ *   wgtscan [-a] [-s [-T] [-t FILE]... [-A FILE]... [-R PATH]... [-C] [-c PATH]...
+ *           [-K FILE]...] [-x] PATH...
  */
 #if defined(_WIN32)
 #  ifndef WIN32_LEAN_AND_MEAN
@@ -21,12 +21,14 @@
 #include "wgt/wgt_codesign.h"
 #include "wgt/wgt_ctl.h"
 #include "wgt/wgt_detect.h"
+#include "wgt/wgt_modsig.h"
 #include "wgt/wgt_pal.h"
 #include "wgt/wgt_pe.h"
 #include "wgt/wgt_soft_hash.h"
 #include "wgt/wgt_soft_pubkey.h"
 #include "wgt/wgt_text.h"
 #include "catalogs.h"
+#include "decompress.h"
 #include "distrust.h"
 #include "links.h"
 #include "revocation.h"
@@ -44,6 +46,10 @@ typedef struct scan {
     uint64_t distrusted, d_disallowed, d_purpose, d_disabled, d_not_before, d_usage, lifetime;
     uint64_t pss, d_revoked, rev_good, rev_unknown, rev_later, rev_revoked;
     uint64_t cs_checked, cs_signed, cs_adhoc, cs_verified, cs_code_bad, cs_errors;
+    uint64_t ms_checked, ms_signed, ms_verified, ms_no_key, ms_bad, ms_errors;
+    uint64_t ms_compressed, ms_decompress_errors;
+    const wgt_span *kkeys;        /* the keys the kernel trusts for modules (-K) */
+    size_t nkkeys;
     const wgt_trust_store *trust; /* NULL: trust is not checked */
     wgt_ac_params params;         /* for embedded signatures and catalogs alike */
     catalogs cats;
@@ -767,6 +773,72 @@ static void print_codesign(scan *s, FILE *o, const wgt_reader *rd, uint64_t base
     fputc('}', o);
 }
 
+/*
+ * Prints "modsig":{...}: the signature appended to a kernel module, judged
+ * as the kernel judges it against the keys given with -K. Printed for
+ * every signed ELF file and every unsigned relocatable one (a module or
+ * object file).
+ */
+static void print_modsig(scan *s, FILE *o, const wgt_reader *rd, uint64_t size, uint32_t e_type)
+{
+    static wgt_modsig ms;
+    const wgt_ac_signer *r = &ms.sig.signer;
+    wgt_status st;
+
+    st = wgt_modsig_check(rd, 0, size, wgt_pal_heap(), &s->params, s->kkeys, s->nkkeys, &ms);
+    if (!(ms.flags & WGT_MS_SIGNED) && WGT_SUCCEEDED(st) && e_type != 1u /* ET_REL */)
+        return;
+    s->ms_checked++;
+    fprintf(o, ",\"modsig\":{\"signed\":%s", (ms.flags & WGT_MS_SIGNED) ? "true" : "false");
+    if (ms.flags & WGT_MS_SIGNED) {
+        s->ms_signed++;
+        fprintf(o, ",\"id_type\":%u,\"sig_len\":%lu", (unsigned)ms.id_type,
+                (unsigned long)ms.sig_len);
+        print_bool(o, "info_ok", (ms.flags & WGT_MS_INFO_OK) != 0);
+    }
+    if (ms.sig.signers != 0) {
+        fprintf(o, ",\"hash\":\"%s\"", wgt_hash_name(ms.sig.signer_alg));
+        print_bool(o, "alg_ok", (ms.flags & WGT_MS_ALG_OK) != 0);
+        if (ms.flags & WGT_MS_AUTHATTRS)
+            print_bool(o, "authattrs", true);
+        fprintf(o, ",\"key_id_kind\":\"%s\"", (ms.flags & WGT_MS_SKID) ? "skid" : "serial");
+        print_hex(o, "key_id", ms.key_id, ms.key_id_len);
+        print_name(o, "issuer", ms.issuer, ms.issuer_len);
+        if (ms.sig.certs != 0)
+            fprintf(o, ",\"certs\":%lu", (unsigned long)ms.sig.certs);
+    }
+    if (WGT_SUCCEEDED(st) && (ms.flags & WGT_MS_SIGNED)) {
+        print_bool(o, "content_ok", (ms.sig.flags & WGT_AC_CONTENT_OK) != 0);
+        print_verdict(o, "signer_ok", r->status, WGT_E_BAD_SIGNATURE);
+        print_name(o, "signer", r->name, r->name_len);
+        if (r->key == WGT_KEY_RSA || r->key == WGT_KEY_EC)
+            fprintf(o, ",\"signer_key\":\"%s-%lu\"", wgt_key_type_name(r->key),
+                    (unsigned long)r->key_bits);
+        if (r->flags & WGT_AC_S_TRUSTED) {
+            fprintf(o, ",\"chain\":%lu", (unsigned long)r->chain_len);
+            print_name(o, "key", r->root_name, r->root_name_len);
+        }
+        print_verdict(o, "trusted", r->trust_status, WGT_E_NOT_FOUND);
+        /* Validity, for information: the kernel does not check it. */
+        if (r->time_status == WGT_OK || r->time_status == WGT_E_EXPIRED)
+            print_bool(o, "valid", r->time_status == WGT_OK);
+        if (r->time_status == WGT_E_EXPIRED)
+            print_name(o, "expired_cert", r->expired_name, r->expired_name_len);
+        print_bool(o, "verified", (ms.flags & WGT_MS_VERIFIED) != 0);
+        if (ms.flags & WGT_MS_VERIFIED)
+            s->ms_verified++;
+        else if (r->trust_status == WGT_E_NOT_FOUND)
+            s->ms_no_key++;
+        else if (r->status == WGT_E_BAD_SIGNATURE || r->trust_status == WGT_E_BAD_SIGNATURE)
+            s->ms_bad++;
+    }
+    if (WGT_FAILED(st)) {
+        s->ms_errors++;
+        fprintf(o, ",\"error\":\"%s\"", wgt_status_name(st));
+    }
+    fputc('}', o);
+}
+
 /* Prints the architecture table of a universal Mach-O as "slices":[...],
  * with each slice's code signature when asked. Stops at the first
  * unreadable entry and names it in "slices_error". */
@@ -808,9 +880,14 @@ static void on_entry(void *ctx, const char *path, const walk_entry *e)
 {
     scan *s = (scan *)ctx;
     wgt_detect_result r;
+    wgt_mem_reader mr;
+    const wgt_reader *rd;
+    uint8_t *plain = NULL;
+    size_t plain_len = 0;
+    comp_kind ck = COMP_NONE;
     wgt_file *f;
     wgt_status st;
-    uint64_t size;
+    uint64_t size, isize;
 
     if (WGT_FAILED(e->status)) {
         print_error(s, path, e->status);
@@ -831,7 +908,30 @@ static void on_entry(void *ctx, const char *path, const walk_entry *e)
         print_error(s, path, st);
         return;
     }
+    if (s->sigs && r.format == WGT_FMT_UNKNOWN &&
+        (ck = comp_detect(path, wgt_file_reader(f))) != COMP_NONE) {
+        /* A compressed kernel module: what follows is about its contents. */
+        s->ms_compressed++;
+        st = comp_read(ck, wgt_file_reader(f), &plain, &plain_len);
+        if (WGT_SUCCEEDED(st)) {
+            wgt_mem_reader_init(&mr, wgt_span_make(plain, plain_len));
+            rd = &mr.reader;
+            st = wgt_detect(rd, &r);
+        }
+        if (WGT_FAILED(st)) {
+            s->ms_decompress_errors++;
+            json_path(stdout, path);
+            printf(",\"size\":%llu,\"compressed\":\"%s\",\"decompress_error\":\"%s\"}\n",
+                   (unsigned long long)size, comp_name(ck), wgt_status_name(st));
+            free(plain);
+            wgt_file_close(f);
+            return;
+        }
+    }
+    rd = plain != NULL ? &mr.reader : wgt_file_reader(f);
+    isize = rd->size;
     if (r.format == WGT_FMT_UNKNOWN && !s->all) {
+        free(plain);
         wgt_file_close(f);
         return;
     }
@@ -839,8 +939,12 @@ static void on_entry(void *ctx, const char *path, const walk_entry *e)
         s->matched++;
 
     json_path(stdout, path);
-    printf(",\"size\":%llu,\"format\":\"%s\",\"kind\":\"%s\"", (unsigned long long)size,
-           wgt_format_name(r.format), wgt_detect_kind(&r));
+    printf(",\"size\":%llu", (unsigned long long)size);
+    if (plain != NULL)
+        printf(",\"compressed\":\"%s\",\"uncompressed_size\":%llu", comp_name(ck),
+               (unsigned long long)isize);
+    printf(",\"format\":\"%s\",\"kind\":\"%s\"", wgt_format_name(r.format),
+           wgt_detect_kind(&r));
     if (r.bits)
         printf(",\"bits\":%u", (unsigned)r.bits);
     if (r.endian != WGT_ENDIAN_NONE)
@@ -853,11 +957,14 @@ static void on_entry(void *ctx, const char *path, const walk_entry *e)
         printf(",\"subtype\":%lu", (unsigned long)r.subtype);
     print_flags(stdout, r.flags);
     if (r.format == WGT_FMT_MACHO_FAT)
-        print_fat_slices(s, stdout, wgt_file_reader(f), r.subtype, path);
+        print_fat_slices(s, stdout, rd, r.subtype, path);
     if (s->sigs && r.format == WGT_FMT_PE)
-        print_authenticode(s, stdout, wgt_file_reader(f));
+        print_authenticode(s, stdout, rd);
     if (s->sigs && r.format == WGT_FMT_MACHO)
-        print_codesign(s, stdout, wgt_file_reader(f), 0, size, path);
+        print_codesign(s, stdout, rd, 0, isize, path);
+    if (s->sigs && r.format == WGT_FMT_ELF)
+        print_modsig(s, stdout, rd, isize, r.subtype);
+    free(plain);
     wgt_file_close(f);
     if (e->has_mode)
         printf(",\"exec_perm\":%s", (e->mode & 0111u) ? "true" : "false");
@@ -870,8 +977,8 @@ static void on_entry(void *ctx, const char *path, const walk_entry *e)
 
 static void usage(void)
 {
-    fputs("usage: wgtscan [-a] [-s [-T] [-t FILE]... [-A FILE]... [-R PATH]... [-C] [-c PATH]...]\n"
-          "               [-x] PATH...\n"
+    fputs("usage: wgtscan [-a] [-s [-T] [-t FILE]... [-A FILE]... [-R PATH]... [-C] [-c PATH]...\n"
+          "               [-K FILE]...] [-x] PATH...\n"
           "  Walks each PATH and prints one JSON object per executable file.\n"
           "  -a       also report files whose format is not recognised\n"
           "  -s       check Authenticode signatures of PE files, embedded and in the\n"
@@ -879,8 +986,9 @@ static void usage(void)
           "           root certificates with their restrictions, completing chains\n"
           "           from its intermediate certificates, distrusting what it\n"
           "           distrusts, and checking revocation against the CRLs it has\n"
-          "           (Windows), and code signatures of Mach-O files, trusting\n"
-          "           the system's root certificates (macOS)\n"
+          "           (Windows), code signatures of Mach-O files, trusting the\n"
+          "           system's root certificates (macOS), and signatures appended\n"
+          "           to kernel modules (ELF), against the keys given with -K\n"
           "  -t FILE  also trust the certificates in FILE (PEM or DER)\n"
           "  -T       do not use the system's certificate stores\n"
           "  -A FILE  apply a Windows root program list: authroot.stl restricts the\n"
@@ -889,6 +997,8 @@ static void usage(void)
           "  -R PATH  also check revocation against the CRLs in PATH (PEM or DER), or\n"
           "           in the files under it\n"
           "  -c PATH  also use the catalog PATH, or the *.cat files under it\n"
+          "  -K FILE  trust the certificates in FILE (PEM or DER) as the kernel's\n"
+          "           module signing keys\n"
           "  -C       do not use the system's catalogs\n"
           "  -x       stay on the filesystem of each PATH (Unix)\n",
           stderr);
@@ -898,7 +1008,7 @@ static void usage(void)
 static bool takes_arg(const char *opt)
 {
     return strcmp(opt, "-t") == 0 || strcmp(opt, "-c") == 0 || strcmp(opt, "-A") == 0 ||
-           strcmp(opt, "-R") == 0;
+           strcmp(opt, "-R") == 0 || strcmp(opt, "-K") == 0;
 }
 
 /*
@@ -1134,13 +1244,40 @@ static bool load_revocation(scan *s, revocation *rv, bool no_system, int argc, c
     return true;
 }
 
+/*
+ * Loads the keys the kernel trusts for modules from each -K FILE. Returns
+ * false after reporting a file that fails.
+ */
+static bool load_kernel_keys(scan *s, roots *kk, int argc, char **argv)
+{
+    size_t added = 0;
+    wgt_status st;
+    int i;
+
+    for (i = 1; i + 1 < argc; i++) {
+        if (strcmp(argv[i], "-K") != 0)
+            continue;
+        st = roots_load_file(kk, argv[++i], &added);
+        if (WGT_FAILED(st)) {
+            fprintf(stderr, "wgtscan: %s: %s\n", argv[i], wgt_status_name(st));
+            return false;
+        }
+    }
+    s->kkeys = kk->certs;
+    s->nkkeys = kk->count;
+    if (kk->count != 0)
+        fprintf(stderr, "wgtscan: %llu kernel module signing keys\n",
+                (unsigned long long)kk->count);
+    return true;
+}
+
 static int run(int argc, char **argv)
 {
     static scan s; /* holds the catalog index */
     static distrust d;
     static revocation rv;
     walk_opts opts;
-    roots rt, ca;
+    roots rt, ca, kk;
     int i, npaths = 0, rc;
     bool no_system = false, no_catalogs = false;
 
@@ -1148,6 +1285,7 @@ static int run(int argc, char **argv)
     memset(&opts, 0, sizeof opts);
     memset(&rt, 0, sizeof rt);
     memset(&ca, 0, sizeof ca);
+    memset(&kk, 0, sizeof kk);
     memset(&d, 0, sizeof d);
     memset(&rv, 0, sizeof rv);
     for (i = 1; i < argc; i++) {
@@ -1184,7 +1322,8 @@ static int run(int argc, char **argv)
         s.params.links = &s.links.cache;
         if (!load_trust(&s, &rt, &ca, &d, no_system, argc, argv) ||
             !load_revocation(&s, &rv, no_system, argc, argv) ||
-            !load_catalogs(&s, no_catalogs, argc, argv)) {
+            !load_catalogs(&s, no_catalogs, argc, argv) || !load_kernel_keys(&s, &kk, argc, argv)) {
+            roots_free(&kk);
             catalogs_free(&s.cats);
             revocation_free(&rv);
             links_free(&s.links);
@@ -1209,6 +1348,7 @@ static int run(int argc, char **argv)
     }
     if (npaths == 0) {
         usage();
+        roots_free(&kk);
         catalogs_free(&s.cats);
         revocation_free(&rv);
         links_free(&s.links);
@@ -1222,7 +1362,7 @@ static int run(int argc, char **argv)
             (unsigned long long)s.files, (unsigned long long)s.matched,
             (unsigned long long)s.errors);
     if (s.sigs) {
-        if (s.sig_checked != 0 || s.cs_checked == 0)
+        if (s.sig_checked != 0 || (s.cs_checked == 0 && s.ms_checked == 0))
             fprintf(stderr,
                     "wgtscan: %llu PE files checked, %llu signed: %llu hash ok, %llu mismatch, "
                     "%llu errors\n",
@@ -1236,6 +1376,23 @@ static int run(int argc, char **argv)
                     (unsigned long long)s.cs_checked, (unsigned long long)s.cs_signed,
                     (unsigned long long)s.cs_adhoc, (unsigned long long)s.cs_verified,
                     (unsigned long long)s.cs_code_bad, (unsigned long long)s.cs_errors);
+        if (s.ms_checked != 0 || s.ms_compressed != 0)
+            fprintf(stderr,
+                    "wgtscan: %llu kernel modules checked, %llu signed: %llu verified, "
+                    "%llu without a key, %llu bad signature, %llu errors\n",
+                    (unsigned long long)s.ms_checked, (unsigned long long)s.ms_signed,
+                    (unsigned long long)s.ms_verified, (unsigned long long)s.ms_no_key,
+                    (unsigned long long)s.ms_bad, (unsigned long long)s.ms_errors);
+        if (s.ms_compressed != 0)
+            fprintf(stderr, "wgtscan: %llu compressed modules, %llu could not be decompressed\n",
+                    (unsigned long long)s.ms_compressed,
+                    (unsigned long long)s.ms_decompress_errors);
+        if (s.ms_signed != 0 && s.nkkeys == 0)
+            fputs("wgtscan: no kernel keys given (-K), so no module signer can be trusted\n",
+                  stderr);
+    }
+    /* What follows is about PE and Mach-O signers, which modules do not count in. */
+    if (s.sigs && (s.sig_checked != 0 || s.cs_checked != 0 || s.ms_checked == 0)) {
         fprintf(stderr,
                 "wgtscan: signers: %llu verified, %llu bad signature, %llu not checked; "
                 "%llu chains ok\n",
@@ -1281,6 +1438,7 @@ static int run(int argc, char **argv)
                     (unsigned long long)s.image_errors);
     }
     rc = s.errors ? 1 : 0;
+    roots_free(&kk);
     catalogs_free(&s.cats);
     revocation_free(&rv);
     links_free(&s.links);

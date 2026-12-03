@@ -531,9 +531,12 @@ static void set_name(char *buf, size_t *len, wgt_span name)
         *len = 0;
 }
 
-/* Verifies the signature of s with w->cur, its certificate. */
-static wgt_status check_signature(sig_work *w, const wgt_alloc *a, const wgt_ac_params *p,
-                                  const cms_signer *s, wgt_span content, wgt_ac_signer *r)
+/*
+ * Verifies the signature of s over w->digest (what the signer signed) with
+ * the key of w->cur.
+ */
+static wgt_status verify_digest(sig_work *w, const wgt_alloc *a, const wgt_ac_params *p,
+                                const cms_signer *s, wgt_ac_signer *r)
 {
     wgt_sig_alg alg;
     wgt_status st;
@@ -552,11 +555,6 @@ static wgt_status check_signature(sig_work *w, const wgt_alloc *a, const wgt_ac_
     n = wgt_hash_size(s->alg);
     if (n == 0)
         return WGT_E_UNSUPPORTED;
-    /* With signed attributes the signer signs them; without, the content. */
-    if (s->signed_attrs.len != 0)
-        CHECK(hash_signed_attrs(p->hash, a, s->alg, s->signed_attrs, w->digest));
-    else
-        CHECK(wgt_hash_span(p->hash, a, s->alg, content, w->digest, sizeof w->digest));
     st = wgt_pubkey_verify(p->pubkey, a, &w->key, &alg, w->digest, n, s->signature);
     if (st == WGT_E_BAD_SIGNATURE && s->bare_ok && alg.scheme == WGT_SIG_RSA_PKCS1) {
         alg.scheme = WGT_SIG_RSA_PKCS1_BARE;
@@ -567,6 +565,21 @@ static wgt_status check_signature(sig_work *w, const wgt_alloc *a, const wgt_ac_
         }
     }
     return st;
+}
+
+/* Verifies the signature of s with w->cur, its certificate. */
+static wgt_status check_signature(sig_work *w, const wgt_alloc *a, const wgt_ac_params *p,
+                                  const cms_signer *s, wgt_span content, wgt_ac_signer *r)
+{
+    /* With signed attributes the signer signs them; without, the content.
+     * verify_digest reports an unknown digest algorithm. */
+    if (wgt_hash_size(s->alg) != 0) {
+        if (s->signed_attrs.len != 0)
+            CHECK(hash_signed_attrs(p->hash, a, s->alg, s->signed_attrs, w->digest));
+        else
+            CHECK(wgt_hash_span(p->hash, a, s->alg, content, w->digest, sizeof w->digest));
+    }
+    return verify_digest(w, a, p, s, r);
 }
 
 /*
@@ -1236,6 +1249,309 @@ wgt_status wgt_sig_check_detached(const wgt_alloc *a, const wgt_ac_params *p, wg
             *signed_attrs = e.value;
     }
     *signer_cert = w->signer_cert;
+    wgt_free_bytes(a, w, sizeof *w);
+    return out->status;
+}
+
+/* ---- The Linux kernel's rules ------------------------------------------ */
+
+/*
+ * Signature algorithms the kernel's PKCS#7 parser takes
+ * (pkcs7_sig_note_pkey_algo): rsaEncryption, ECDSA with SHA-1, SHA-2, or
+ * SHA-3, GOST R 34.10-2012, and ML-DSA. Anything else, sha256WithRSAEncryption
+ * and RSASSA-PSS included, fails with ENOPKG.
+ */
+static const struct {
+    uint8_t len;
+    uint8_t oid[9];
+} k_kernel_sig_oids[] = {
+    { 9, { 0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x01, 0x01 } }, /* rsaEncryption */
+    { 7, { 0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x04, 0x01 } },             /* ecdsa-with-SHA1 */
+    { 8, { 0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x04, 0x03, 0x01 } },       /* ecdsa-with-SHA224 */
+    { 8, { 0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x04, 0x03, 0x02 } },       /* ecdsa-with-SHA256 */
+    { 8, { 0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x04, 0x03, 0x03 } },       /* ecdsa-with-SHA384 */
+    { 8, { 0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x04, 0x03, 0x04 } },       /* ecdsa-with-SHA512 */
+    { 9, { 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x03, 0x0A } }, /* ecdsa-with-SHA3-256 */
+    { 9, { 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x03, 0x0B } }, /* ecdsa-with-SHA3-384 */
+    { 9, { 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x03, 0x0C } }, /* ecdsa-with-SHA3-512 */
+    { 9, { 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x03, 0x11 } }, /* ML-DSA-44 */
+    { 9, { 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x03, 0x12 } }, /* ML-DSA-65 */
+    { 9, { 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x03, 0x13 } }, /* ML-DSA-87 */
+    { 8, { 0x2A, 0x85, 0x03, 0x07, 0x01, 0x01, 0x01, 0x01 } },       /* GOST 2012 256 */
+    { 8, { 0x2A, 0x85, 0x03, 0x07, 0x01, 0x01, 0x01, 0x02 } },       /* GOST 2012 512 */
+};
+
+static bool kernel_sig_alg(wgt_span alg)
+{
+    wgt_der_elem seq, oid;
+    wgt_span body;
+    size_t i;
+
+    if (WGT_FAILED(wgt_der_expect(&alg, WGT_DER_SEQUENCE, &seq)))
+        return false;
+    body = seq.value;
+    if (WGT_FAILED(wgt_der_expect(&body, WGT_DER_OID, &oid)))
+        return false;
+    for (i = 0; i < WGT_ARRAY_COUNT(k_kernel_sig_oids); i++)
+        if (wgt_der_oid_is(&oid, k_kernel_sig_oids[i].oid, k_kernel_sig_oids[i].len))
+            return true;
+    return false;
+}
+
+/* Splits a SignerIdentifier into the issuer Name and serial, or the SKID. */
+static wgt_status parse_sid(wgt_span sid, wgt_sig_kernel *k)
+{
+    wgt_der_elem e, name, serial;
+    wgt_span body;
+
+    CHECK(wgt_der_read(&sid, &e));
+    if (e.tag == WGT_DER_CTX(0)) {
+        k->sid_skid = true;
+        k->sid_issuer = wgt_span_make(NULL, 0);
+        k->sid_id = e.value;
+        return e.value.len != 0 ? WGT_OK : WGT_E_MALFORMED;
+    }
+    if (e.tag != WGT_DER_SEQUENCE)
+        return WGT_E_MALFORMED;
+    body = e.value;
+    CHECK(wgt_der_expect(&body, WGT_DER_SEQUENCE, &name));
+    CHECK(wgt_der_expect(&body, WGT_DER_INTEGER, &serial));
+    k->sid_skid = false;
+    k->sid_issuer = name.whole;
+    k->sid_id = serial.value;
+    return WGT_OK;
+}
+
+/* How find_key matches a key (keyring certificate) in w->cand. */
+#define KEY_IS_CUR   0 /* it is w->cur: the same issuer and serial, or the same SKID */
+#define KEY_ISSUED   1 /* it issued w->cur: its SKID is w->cur's authority key id */
+#define KEY_IS_SIGNER 2 /* the SignerIdentifier names it */
+
+static bool key_matches(const sig_work *w, const wgt_sig_kernel *k, int how)
+{
+    const wgt_x509 *c = &w->cand, *x = &w->cur;
+
+    switch (how) {
+    case KEY_IS_CUR:
+        return (span_eq(c->issuer, x->issuer) && span_eq(c->serial, x->serial)) ||
+               (x->ski.len != 0 && span_eq(c->ski, x->ski));
+    case KEY_ISSUED:
+        return x->aki.len != 0 && span_eq(c->ski, x->aki);
+    default:
+        if (k->sid_skid)
+            return span_eq(c->ski, k->sid_id);
+        return span_eq(c->issuer, k->sid_issuer) && span_eq(c->serial, k->sid_id);
+    }
+}
+
+/* Finds the first key that matches as how says, leaving it in w->cand. */
+static bool find_key(sig_work *w, wgt_sig_kernel *k, int how, int32_t *idx)
+{
+    wgt_span c;
+    size_t i;
+
+    for (i = 0; i < k->key_count && i < (size_t)INT32_MAX; i++) {
+        c = k->keys[i];
+        if (WGT_FAILED(wgt_x509_parse(&c, &w->cand)))
+            continue;
+        if (key_matches(w, k, how)) {
+            *idx = (int32_t)i;
+            return true;
+        }
+    }
+    return false;
+}
+
+/* Notes whether x was within its validity period at p->now. */
+static void kernel_note_valid(const wgt_x509 *x, const wgt_ac_params *p, wgt_ac_signer *r)
+{
+    if (!p->have_now || r->time_status != WGT_OK)
+        return;
+    if (wgt_x509_valid_at(x, p->now) != WGT_OK) {
+        r->time_status = WGT_E_EXPIRED;
+        set_name(r->expired_name, &r->expired_name_len, x->subject);
+    }
+}
+
+/* Records the outcome of verifying with the key in w->cand. */
+static void kernel_trusted(sig_work *w, wgt_sig_kernel *k, wgt_status st, uint32_t len,
+                           int32_t idx, wgt_ac_signer *r)
+{
+    r->trust_status = st;
+    if (st != WGT_OK)
+        return;
+    r->flags |= WGT_AC_S_TRUSTED | WGT_AC_S_CHAIN_OK;
+    r->chain_status = WGT_OK;
+    r->chain_len = len;
+    set_name(r->root_name, &r->root_name_len, w->cand.subject);
+    k->key_index = idx;
+}
+
+/*
+ * pkcs7_verify_one, pkcs7_verify_sig_chain, and pkcs7_validate_trust_one:
+ * the signer's certificate is looked for among those carried only by
+ * issuer and serial number. When found, it must verify the signature, and
+ * each certificate up from it whose issuer is carried (by authority key
+ * identifier) must verify; a failure is fatal. The first certificate on
+ * that path that is itself a key vouches for the signature below it;
+ * failing that, a key that issued the top certificate vouches for it;
+ * and an unknown self-signed certificate ends the search. Last, a key
+ * that the SignerIdentifier names vouches for the signature directly.
+ */
+static void kernel_trust(sig_work *w, const wgt_alloc *a, const wgt_ac_params *p,
+                         wgt_sig_kernel *k, wgt_ac_signer *r)
+{
+    const cms_signer *s = &w->sd.signer;
+    wgt_span certs, below = wgt_span_make(NULL, 0);
+    wgt_status st;
+    uint32_t len = 1;
+    int32_t idx;
+    bool found = false;
+
+    certs = w->sd.certs;
+    if (!k->sid_skid)
+        while (!found && next_cert(&certs, &w->cur))
+            found = sid_matches(s->sid, &w->cur);
+    if (found) {
+        set_name(r->name, &r->name_len, w->cur.subject);
+        r->status = verify_digest(w, a, p, s, r);
+        if (r->status != WGT_OK) {
+            r->chain_status = r->trust_status = r->status;
+            return;
+        }
+        r->flags |= WGT_AC_S_SIG_OK;
+        for (;;) {
+            kernel_note_valid(&w->cur, p, r);
+            if (find_key(w, k, KEY_IS_CUR, &idx)) {
+                /* The key vouches for what the certificate signed. */
+                kernel_note_valid(&w->cand, p, r);
+                if (below.len == 0) {
+                    w->cur = w->cand;
+                    st = verify_digest(w, a, p, s, r);
+                } else if (WGT_FAILED(wgt_x509_parse(&below, &w->cur))) {
+                    st = WGT_E_MALFORMED;
+                } else {
+                    st = ++w->checks > MAX_CHECKS ? WGT_E_UNSUPPORTED : check_link(w, a, p);
+                }
+                kernel_trusted(w, k, st, len, idx, r);
+                return;
+            }
+            if (w->cur.flags & WGT_X509_F_SELF_ISSUED) {
+                r->flags |= WGT_AC_S_CHAIN_OK | WGT_AC_S_ROOT_INCLUDED;
+                r->chain_status = WGT_OK;
+                r->chain_len = len;
+                set_name(r->root_name, &r->root_name_len, w->cur.subject);
+                r->trust_status = WGT_E_NOT_FOUND; /* an unknown root */
+                return;
+            }
+            found = false;
+            certs = w->sd.certs;
+            while (!found && w->cur.aki.len != 0 && next_cert(&certs, &w->cand))
+                found = span_eq(w->cand.ski, w->cur.aki) && !span_eq(w->cand.whole, w->cur.whole);
+            if (!found)
+                break;
+            st = ++w->checks > MAX_CHECKS || len == MAX_CHAIN ? WGT_E_UNSUPPORTED
+                                                               : check_link(w, a, p);
+            if (st != WGT_OK) {
+                r->chain_status = r->trust_status = st;
+                return;
+            }
+            below = w->cur.whole;
+            w->cur = w->cand;
+            len++;
+        }
+        r->flags |= WGT_AC_S_CHAIN_OK;
+        r->chain_status = WGT_OK;
+        r->chain_len = len;
+        set_name(r->root_name, &r->root_name_len, w->cur.issuer);
+        if (find_key(w, k, KEY_ISSUED, &idx)) {
+            st = ++w->checks > MAX_CHECKS ? WGT_E_UNSUPPORTED : check_link(w, a, p);
+            if (st == WGT_OK)
+                kernel_note_valid(&w->cand, p, r);
+            kernel_trusted(w, k, st, len + 1, idx, r);
+            return;
+        }
+        found = true;
+    }
+    if (find_key(w, k, KEY_IS_SIGNER, &idx)) {
+        w->cur = w->cand;
+        if (!found)
+            set_name(r->name, &r->name_len, w->cur.subject);
+        kernel_note_valid(&w->cur, p, r);
+        st = verify_digest(w, a, p, s, r);
+        if (!found) {
+            r->status = st;
+            if (st == WGT_OK)
+                r->flags |= WGT_AC_S_SIG_OK;
+        }
+        kernel_trusted(w, k, st, 1, idx, r);
+        return;
+    }
+    if (!found)
+        r->status = r->chain_status = r->time_status = WGT_E_NOT_FOUND;
+    r->trust_status = WGT_E_NOT_FOUND;
+}
+
+wgt_status wgt_sig_check_kernel(const wgt_alloc *a, const wgt_ac_params *p, wgt_span ci,
+                                wgt_sig_kernel *k, wgt_ac_sig *out)
+{
+    uint8_t md[WGT_HASH_MAX_SIZE];
+    const cms_signer *s;
+    wgt_ac_signer *r = &out->signer;
+    sig_work *w;
+    wgt_status st;
+    size_t n;
+
+    wgt_memset(out, 0, sizeof *out);
+    k->authattrs = k->alg_ok = k->sid_skid = false;
+    k->sid_issuer = k->sid_id = wgt_span_make(NULL, 0);
+    k->key_index = -1;
+    init_signer(r);
+    init_signer(&out->ts.tsa);
+    out->ts.status = WGT_E_NOT_FOUND;
+    w = (sig_work *)wgt_alloc_bytes(a, sizeof *w);
+    if (w == NULL) {
+        out->status = WGT_E_NO_MEMORY;
+        return out->status;
+    }
+    sig_work_init(w, false);
+    st = parse_signed_data(ci, oid_data, sizeof oid_data, true, &w->sd);
+    s = &w->sd.signer;
+    if (WGT_SUCCEEDED(st))
+        st = parse_sid(s->sid, k);
+    if (WGT_FAILED(st))
+        goto done;
+    out->signers = w->sd.signers;
+    out->certs = count_certs(w->sd.certs);
+    out->signer_alg = s->alg;
+    k->authattrs = s->signed_attrs.len != 0;
+    k->alg_ok = kernel_sig_alg(s->sig_alg);
+    n = wgt_hash_size(s->alg);
+    if (n == 0 || s->alg == WGT_HASH_MD5) {
+        st = WGT_E_UNSUPPORTED; /* pkcs7_sig_note_digest_algo: ENOPKG */
+        goto done;
+    }
+    st = k->digest_fn(k->ctx, s->alg, md);
+    if (WGT_FAILED(st))
+        goto done;
+    if (!k->authattrs) {
+        out->flags |= WGT_AC_CONTENT_OK; /* the signer signs the content itself */
+        wgt_memcpy(w->digest, md, n);
+    } else {
+        if (s->message_digest.len == n && wgt_memcmp(s->message_digest.p, md, n) == 0)
+            out->flags |= WGT_AC_CONTENT_OK;
+        st = hash_signed_attrs(p->hash, a, s->alg, s->signed_attrs, w->digest);
+        if (WGT_FAILED(st))
+            goto done;
+    }
+    if (p->pubkey != NULL) {
+        r->time_status = p->have_now ? WGT_OK : WGT_E_UNSUPPORTED;
+        kernel_trust(w, a, p, k, r);
+        if (r->time_status == WGT_OK)
+            r->flags |= WGT_AC_S_VALID;
+    }
+done:
+    out->status = st;
     wgt_free_bytes(a, w, sizeof *w);
     return out->status;
 }

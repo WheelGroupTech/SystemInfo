@@ -49,5 +49,6 @@ void test_catalog(void);
 void test_policy(void);
 void test_crl(void);
 void test_codesign(void);
+void test_modsig(void);
 
 #endif /* WGT_TEST_H */
