@@ -47,10 +47,13 @@ include/wgt/              Core public headers
   wgt_codesign.h          Apple code signatures embedded in Mach-O images
   wgt_modsig.h            Signatures appended to Linux kernel modules
 core/                     Portable, OS-free, kernel-safe C (list in core/sources.cmake)
-crypto/                   Hash and signature providers (list in crypto/sources.cmake)
-  soft/                   Portable MD5, SHA-1, SHA-2, RSA (PKCS#1 v1.5, PSS) and ECDSA verification, same rules as core/
+crypto/                   Hash and signature providers (list in crypto/sources.cmake), same rules as core/
+  soft/                   Portable MD5, SHA-1, SHA-2, RSA (PKCS#1 v1.5, PSS) and ECDSA verification
+  compare/                Providers that ask two others and report where they disagree
+  selftest/               Known-answer tests for any provider
 pal/                      Platform abstraction layers
   include/wgt/wgt_pal.h   User-space PAL API
+  include/wgt/wgt_os_crypto.h  The system's own crypto as providers (CNG on Windows)
   win-user/               Win32
   posix-user/             Linux, macOS, BSD, Solaris
 tools/wgtscan/            Scanner CLI (filesystem walk lives here, not in core)
@@ -62,7 +65,7 @@ scripts/                  Developer scripts (remote macOS build over SSH)
 ```
 
 Planned: `pal/win-km`, `pal/linux-km`, `pal/netbsd-km`, ... (kernel PALs);
-more `crypto/` providers (CNG, Linux kernel crypto, CommonCrypto);
+providers for the system's crypto on Linux and macOS;
 a `core/elf` parser.
 
 ## Rules for core/
@@ -123,7 +126,7 @@ git remote add mac user@host:path/to/SystemInfo
 
 ```sh
 wgtscan [-a] [-s [-T] [-t FILE]... [-A FILE]... [-R PATH]... [-C] [-c PATH]... [-K FILE]...]
-        [-x] PATH...
+        [-P soft|os|both] [-x] PATH...
 ```
 
 Walks each path and prints one JSON object per line for every recognised
@@ -176,6 +179,10 @@ executable:
   reads a catalog file, or every `*.cat` file under a directory
   (repeatable), and `-C` leaves the system's out. Elsewhere catalogs come
   from `-c` only, for checking a Windows image from another system.
+- `-P` chooses the crypto that verifies: `soft`, the code in `crypto/soft`
+  (the default); `os`, the system's own; or `both`, which reports ours and
+  checks the system's against it (Windows only so far; see
+  [Checking the system's crypto](#checking-the-systems-crypto)).
 - Universal (fat) Mach-O files list every architecture in `slices`, in file
   order, with `arch` named as `lipo -archs` names it (`arm64e`, `x86_64h`,
   `i386`, ...). The top-level `machine` is the first slice and `subtype` is
@@ -187,7 +194,8 @@ executable:
 - Paths that are not valid UTF-8 are written with U+FFFD plus an exact
   `path_hex` copy.
 - Errors (for example `"error":"access"`) are reported per path; the exit
-  status is 1 if any occurred. Run elevated for a complete inventory.
+  status is 1 if any occurred, or 3 when `-P` found the system's crypto
+  wrong. Run elevated for a complete inventory.
 
 Detected formats: PE (PE32/PE32+, DLL, native/driver, EFI, .NET), DOS MZ,
 ELF (32/64, either byte order), Mach-O (thin and universal), `#!` scripts,
@@ -521,6 +529,56 @@ an embedded signature were also checked with `Get-AuthenticodeSignature`:
 
 A sample of 60 of the 219 files with an embedded signature that is not
 trusted or not valid also showed `Valid` with type `Catalog`.
+
+### Checking the system's crypto
+
+`wgtscan -s` verifies with its own code and never asks the system's crypto
+library. With `-P both` it puts every hash and signature check to the
+system's library as well (CNG on Windows) and compares the answers. The
+results reported are still ours; a disagreement means that the system's
+library has been tampered with or is broken, or that ours is.
+
+- Each file gets `"crypto_check":{"compared":37,"conflicts":0,"not_compared":0,"os_errors":0}`.
+  `not_compared` counts what one side does not support, and `os_errors`
+  what failed without an answer.
+- A conflict is two different digests, or a signature that one side accepts
+  and the other rejects. Each has a line of its own after the file's, with
+  `"event":"crypto_conflict"`, both answers (`ours`, `os`), and the digest,
+  public key (`spki`), and signature, so that it can be checked elsewhere.
+  Those found while loading catalogs, CRLs, or trust lists have `phase` in
+  place of `path`.
+- Certificate links are verified once and remembered, so a conflict in a
+  chain shows on the first file that uses it only.
+- Both libraries first go through a self-test with known answers. If the
+  system's fails, `both` goes on and `os` stops.
+- The exit status is 3 after any conflict or failed self-test.
+
+**What agreement does not show.** No conflict means that the system's crypto
+gave this process the right answers, not that the system is sound:
+
+- `WinVerifyTrust` and the providers registered for it are not used or
+  checked, so signature checking hijacked there goes unnoticed.
+- Code hooked in other processes only is not seen.
+- With any `-P`, the root certificates, CRLs, clock, and file contents come
+  from the system. A rogue root in its store is trusted (use `-T -t FILE` to
+  bring your own), and a compromised kernel can show clean files. To rule
+  that out, scan the disk from another system.
+- A wgtscan that was tampered with proves nothing; run a copy you trust.
+
+`-P os` verifies with the system's library alone, with our parsing and chain
+building. The memory of links already verified still uses our SHA-256.
+
+Results of `-P both` on one Windows 11 machine, with no conflicts, nothing
+left uncompared, and no errors from CNG:
+
+| Tree | Results compared |
+|---|---|
+| `C:\Windows\System32` | 99,555 |
+| `C:\Program Files` | 930,371 |
+| `C:\Program Files (x86)` | 866,587 |
+
+On `System32\drivers` without catalogs (warm cache), `-P soft` took 2.1 s,
+`-P both` 2.5 s, and `-P os` 1.3 s.
 
 ### Mach-O code signatures
 

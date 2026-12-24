@@ -53,6 +53,8 @@ static const struct {
     { "crl", test_crl },
     { "codesign", test_codesign },
     { "modsig", test_modsig },
+    { "compare", test_compare },
+    { "os_crypto", test_os_crypto },
 };
 
 /* Runs every test, or only those named on the command line. */

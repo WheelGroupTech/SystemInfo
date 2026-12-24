@@ -50,5 +50,7 @@ void test_policy(void);
 void test_crl(void);
 void test_codesign(void);
 void test_modsig(void);
+void test_compare(void);
+void test_os_crypto(void);
 
 #endif /* WGT_TEST_H */

@@ -3,7 +3,7 @@
  * wgtscan - find executable files and report their formats as JSON lines.
  *
  *   wgtscan [-a] [-s [-T] [-t FILE]... [-A FILE]... [-R PATH]... [-C] [-c PATH]...
- *           [-K FILE]...] [-x] PATH...
+ *           [-K FILE]... [-P soft|os|both]] [-x] PATH...
  */
 #if defined(_WIN32)
 #  ifndef WIN32_LEAN_AND_MEAN
@@ -24,10 +24,9 @@
 #include "wgt/wgt_modsig.h"
 #include "wgt/wgt_pal.h"
 #include "wgt/wgt_pe.h"
-#include "wgt/wgt_soft_hash.h"
-#include "wgt/wgt_soft_pubkey.h"
 #include "wgt/wgt_text.h"
 #include "catalogs.h"
+#include "cryptocheck.h"
 #include "decompress.h"
 #include "distrust.h"
 #include "links.h"
@@ -54,6 +53,7 @@ typedef struct scan {
     wgt_ac_params params;         /* for embedded signatures and catalogs alike */
     catalogs cats;
     links links;                  /* certificate links already verified */
+    cryptocheck crypto;           /* what verifies them (-P) */
 } scan;
 
 /* Writes s as a JSON string. Bytes that are not UTF-8 become U+FFFD;
@@ -876,6 +876,21 @@ static void print_error(scan *s, const char *path, wgt_status st)
     printf(",\"error\":\"%s\"}\n", wgt_status_name(st));
 }
 
+/*
+ * Prints the conflicts found since the last call, one line each, as found in
+ * the file path or else while loading what phase names.
+ */
+static void print_conflicts(scan *s, const char *path, const char *phase)
+{
+    while (s->crypto.pending != 0) {
+        if (path != NULL)
+            json_path(stdout, path);
+        else
+            printf("{\"phase\":\"%s\"", phase);
+        cryptocheck_print_conflict(&s->crypto, stdout);
+    }
+}
+
 static void on_entry(void *ctx, const char *path, const walk_entry *e)
 {
     scan *s = (scan *)ctx;
@@ -938,6 +953,7 @@ static void on_entry(void *ctx, const char *path, const walk_entry *e)
     if (r.format != WGT_FMT_UNKNOWN)
         s->matched++;
 
+    cryptocheck_begin_file(&s->crypto);
     json_path(stdout, path);
     printf(",\"size\":%llu", (unsigned long long)size);
     if (plain != NULL)
@@ -964,6 +980,7 @@ static void on_entry(void *ctx, const char *path, const walk_entry *e)
         print_codesign(s, stdout, rd, 0, isize, path);
     if (s->sigs && r.format == WGT_FMT_ELF)
         print_modsig(s, stdout, rd, isize, r.subtype);
+    cryptocheck_print_file(&s->crypto, stdout);
     free(plain);
     wgt_file_close(f);
     if (e->has_mode)
@@ -973,12 +990,13 @@ static void on_entry(void *ctx, const char *path, const walk_entry *e)
         (void)json_str(stdout, r.interp, strlen(r.interp));
     }
     fputs("}\n", stdout);
+    print_conflicts(s, path, NULL);
 }
 
 static void usage(void)
 {
     fputs("usage: wgtscan [-a] [-s [-T] [-t FILE]... [-A FILE]... [-R PATH]... [-C] [-c PATH]...\n"
-          "               [-K FILE]...] [-x] PATH...\n"
+          "               [-K FILE]... [-P soft|os|both]] [-x] PATH...\n"
           "  Walks each PATH and prints one JSON object per executable file.\n"
           "  -a       also report files whose format is not recognised\n"
           "  -s       check Authenticode signatures of PE files, embedded and in the\n"
@@ -1000,6 +1018,9 @@ static void usage(void)
           "  -K FILE  trust the certificates in FILE (PEM or DER) as the kernel's\n"
           "           module signing keys\n"
           "  -C       do not use the system's catalogs\n"
+          "  -P WHICH verify with the built-in crypto (soft, the default), with the\n"
+          "           system's (os), or with both, reporting where they disagree; the\n"
+          "           exit status is 3 if they do\n"
           "  -x       stay on the filesystem of each PATH (Unix)\n",
           stderr);
 }
@@ -1008,7 +1029,7 @@ static void usage(void)
 static bool takes_arg(const char *opt)
 {
     return strcmp(opt, "-t") == 0 || strcmp(opt, "-c") == 0 || strcmp(opt, "-A") == 0 ||
-           strcmp(opt, "-R") == 0 || strcmp(opt, "-K") == 0;
+           strcmp(opt, "-R") == 0 || strcmp(opt, "-K") == 0 || strcmp(opt, "-P") == 0;
 }
 
 /*
@@ -1279,7 +1300,8 @@ static int run(int argc, char **argv)
     walk_opts opts;
     roots rt, ca, kk;
     int i, npaths = 0, rc;
-    bool no_system = false, no_catalogs = false;
+    bool no_system = false, no_catalogs = false, have_mode = false, ok;
+    crypto_mode mode = CRYPTO_SOFT;
 
     memset(&s, 0, sizeof s);
     memset(&opts, 0, sizeof opts);
@@ -1297,6 +1319,13 @@ static int run(int argc, char **argv)
             no_system = true;
         else if (strcmp(argv[i], "-C") == 0)
             no_catalogs = true;
+        else if (strcmp(argv[i], "-P") == 0 && i + 1 < argc) {
+            if (!cryptocheck_mode(argv[++i], &mode)) {
+                fprintf(stderr, "wgtscan: -P %s: not soft, os, or both\n", argv[i]);
+                return 2;
+            }
+            have_mode = true;
+        }
         else if (takes_arg(argv[i]) && i + 1 < argc)
             i++;
         else if (strcmp(argv[i], "-x") == 0)
@@ -1309,20 +1338,34 @@ static int run(int argc, char **argv)
             return 2;
         }
     }
+    if (have_mode && !s.sigs) {
+        fputs("wgtscan: -P needs -s\n", stderr);
+        return 2;
+    }
     if (s.sigs) {
+        rc = cryptocheck_init(&s.crypto, mode);
+        if (rc != 0)
+            return rc;
         if (!load_roots(&rt, no_system, argc, argv)) {
+            cryptocheck_free(&s.crypto);
             roots_free(&rt);
             return 2;
         }
-        s.params.hash = wgt_soft_hash_provider();
-        s.params.pubkey = wgt_soft_pubkey_provider();
+        s.params.hash = d.hash = s.crypto.hash;
+        s.params.pubkey = s.crypto.pubkey;
         s.params.have_now = true;
         s.params.now = (int64_t)time(NULL);
         links_init(&s.links);
         s.params.links = &s.links.cache;
-        if (!load_trust(&s, &rt, &ca, &d, no_system, argc, argv) ||
-            !load_revocation(&s, &rv, no_system, argc, argv) ||
-            !load_catalogs(&s, no_catalogs, argc, argv) || !load_kernel_keys(&s, &kk, argc, argv)) {
+        ok = load_trust(&s, &rt, &ca, &d, no_system, argc, argv);
+        print_conflicts(&s, NULL, "trust");
+        ok = ok && load_revocation(&s, &rv, no_system, argc, argv);
+        print_conflicts(&s, NULL, "revocation");
+        ok = ok && load_catalogs(&s, no_catalogs, argc, argv);
+        print_conflicts(&s, NULL, "catalogs");
+        ok = ok && load_kernel_keys(&s, &kk, argc, argv);
+        if (!ok) {
+            cryptocheck_free(&s.crypto);
             roots_free(&kk);
             catalogs_free(&s.cats);
             revocation_free(&rv);
@@ -1348,6 +1391,7 @@ static int run(int argc, char **argv)
     }
     if (npaths == 0) {
         usage();
+        cryptocheck_free(&s.crypto);
         roots_free(&kk);
         catalogs_free(&s.cats);
         revocation_free(&rv);
@@ -1437,7 +1481,9 @@ static int run(int argc, char **argv)
                     (unsigned long long)s.cat_ok, (unsigned long long)s.unsigned_unlisted,
                     (unsigned long long)s.image_errors);
     }
-    rc = s.errors ? 1 : 0;
+    cryptocheck_summary(&s.crypto, stderr);
+    rc = cryptocheck_alarm(&s.crypto) ? 3 : s.errors ? 1 : 0;
+    cryptocheck_free(&s.crypto);
     roots_free(&kk);
     catalogs_free(&s.cats);
     revocation_free(&rv);

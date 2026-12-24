@@ -42,6 +42,11 @@ static void forget(distrust *d)
     d->seen_cap = d->seen_used = 0;
 }
 
+static const wgt_hash_provider *hasher(const distrust *d)
+{
+    return d->hash != NULL ? d->hash : wgt_soft_hash_provider();
+}
+
 wgt_status distrust_add_cert(distrust *d, const uint8_t *der, size_t len)
 {
     wgt_status st;
@@ -55,7 +60,7 @@ wgt_status distrust_add_cert(distrust *d, const uint8_t *der, size_t len)
         d->certs = c;
         d->certs_cap = cap;
     }
-    st = wgt_hash_span(wgt_soft_hash_provider(), wgt_pal_heap(), WGT_HASH_SHA256,
+    st = wgt_hash_span(hasher(d), wgt_pal_heap(), WGT_HASH_SHA256,
                        wgt_span_make(der, len), d->certs[d->ncerts], 32);
     if (WGT_FAILED(st))
         return st;
@@ -107,7 +112,7 @@ wgt_status distrust_add_ctl(distrust *d, uint8_t *der, size_t len)
 /* Whether cert is distrusted, worked out afresh. */
 static bool judge(const distrust *d, wgt_span cert)
 {
-    const wgt_hash_provider *hp = wgt_soft_hash_provider();
+    const wgt_hash_provider *hp = hasher(d);
     uint8_t id[WGT_HASH_MAX_SIZE];
     wgt_span key;
     size_t i, n;

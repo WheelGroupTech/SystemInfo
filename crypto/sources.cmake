@@ -8,3 +8,10 @@ set(WGT_CRYPTO_SOFT_SOURCES
     soft/wgt_soft_pubkey.c
     soft/wgt_soft_rsa.c
 )
+
+# Providers that compare two others, and known-answer tests for any provider.
+# Same rules again.
+set(WGT_CRYPTO_CHECK_SOURCES
+    compare/wgt_compare.c
+    selftest/wgt_selftest.c
+)

@@ -9,6 +9,7 @@
 #define WGTSCAN_DISTRUST_H
 
 #include "wgt/wgt_ctl.h"
+#include "wgt/wgt_hash.h"
 #include "wgt/wgt_status.h"
 #include "wgt/wgt_trust.h"
 
@@ -29,6 +30,7 @@ typedef struct distrust_seen {
 } distrust_seen;
 
 typedef struct distrust {
+    const wgt_hash_provider *hash; /* set before anything is added; NULL: the portable one */
     uint8_t (*certs)[32]; /* SHA-256 of each distrusted certificate, sorted */
     size_t ncerts, certs_cap;
     distrust_list *lists;

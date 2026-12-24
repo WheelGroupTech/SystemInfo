@@ -29,6 +29,12 @@ target_include_directories(wgt_crypto_soft PUBLIC crypto/include)
 target_link_libraries(wgt_crypto_soft PUBLIC wgt_core)
 wgt_warnings(wgt_crypto_soft CORE)
 
+list(TRANSFORM WGT_CRYPTO_CHECK_SOURCES PREPEND crypto/)
+add_library(wgt_crypto_check STATIC ${WGT_CRYPTO_CHECK_SOURCES})
+target_include_directories(wgt_crypto_check PUBLIC crypto/include)
+target_link_libraries(wgt_crypto_check PUBLIC wgt_core)
+wgt_warnings(wgt_crypto_check CORE)
+
 # ---- User-space platform abstraction layer --------------------------------
 if(WIN32)
     add_library(wgt_pal STATIC pal/win-user/wgt_pal_win.c)
@@ -39,6 +45,16 @@ target_include_directories(wgt_pal PUBLIC pal/include)
 target_link_libraries(wgt_pal PUBLIC wgt_core)
 wgt_warnings(wgt_pal)
 
+# The operating system's own crypto as providers, to compare with ours.
+if(WIN32)
+    add_library(wgt_os_crypto STATIC pal/win-user/wgt_pal_cng.c)
+else()
+    add_library(wgt_os_crypto STATIC pal/posix-user/wgt_pal_nocrypto.c)
+endif()
+target_include_directories(wgt_os_crypto PUBLIC pal/include)
+target_link_libraries(wgt_os_crypto PUBLIC wgt_core)
+wgt_warnings(wgt_os_crypto)
+
 # ---- Tools ----------------------------------------------------------------
 if(WGT_BUILD_TOOLS)
     if(WIN32)
@@ -46,38 +62,49 @@ if(WGT_BUILD_TOOLS)
     else()
         set(WGTSCAN_OS tools/wgtscan/walk_posix.c tools/wgtscan/roots_posix.c)
     endif()
-    add_executable(wgtscan tools/wgtscan/main.c tools/wgtscan/roots.c tools/wgtscan/catalogs.c
+    set(WGTSCAN_SOURCES tools/wgtscan/main.c tools/wgtscan/roots.c tools/wgtscan/catalogs.c
                    tools/wgtscan/links.c tools/wgtscan/distrust.c tools/wgtscan/pem.c
                    tools/wgtscan/revocation.c tools/wgtscan/decompress.c
+                   tools/wgtscan/cryptocheck.c
                    ${WGTSCAN_OS})
-    target_link_libraries(wgtscan PRIVATE wgt_pal wgt_crypto_soft)
-    if(WIN32)
-        target_link_libraries(wgtscan PRIVATE shell32 crypt32 advapi32)
-    elseif(APPLE)
-        target_link_libraries(wgtscan PRIVATE "-framework Security" "-framework CoreFoundation")
-    endif()
-    # Compressed kernel modules (.ko.xz, .ko.zst, .ko.gz), with whichever of
-    # the system's libraries are there. Only the tool links them, never core.
-    if(NOT WIN32)
-        find_package(LibLZMA QUIET)
-        find_package(ZLIB QUIET)
-        find_path(WGT_ZSTD_INCLUDE_DIR zstd.h)
-        find_library(WGT_ZSTD_LIBRARY zstd)
-        if(LIBLZMA_FOUND)
-            target_compile_definitions(wgtscan PRIVATE WGTSCAN_HAVE_LZMA)
-            target_link_libraries(wgtscan PRIVATE LibLZMA::LibLZMA)
+
+    # wgtscan_program(<name> <library with wgt_os_crypto_open>)
+    function(wgtscan_program name os_crypto)
+        add_executable(${name} ${WGTSCAN_SOURCES})
+        target_link_libraries(${name} PRIVATE wgt_pal wgt_crypto_soft wgt_crypto_check ${os_crypto})
+        if(WIN32)
+            target_link_libraries(${name} PRIVATE shell32 crypt32 advapi32)
+            if(NOT WGT_SANITIZE) # the ASan runtime DLL is found through PATH
+                # Take DLLs from System32 only, never from beside the program.
+                target_link_options(${name} PRIVATE "LINKER:/DEPENDENTLOADFLAG:0x800")
+            endif()
+        elseif(APPLE)
+            target_link_libraries(${name} PRIVATE "-framework Security" "-framework CoreFoundation")
         endif()
-        if(ZLIB_FOUND)
-            target_compile_definitions(wgtscan PRIVATE WGTSCAN_HAVE_ZLIB)
-            target_link_libraries(wgtscan PRIVATE ZLIB::ZLIB)
+        # Compressed kernel modules (.ko.xz, .ko.zst, .ko.gz), with whichever of
+        # the system's libraries are there. Only the tool links them, never core.
+        if(NOT WIN32)
+            find_package(LibLZMA QUIET)
+            find_package(ZLIB QUIET)
+            find_path(WGT_ZSTD_INCLUDE_DIR zstd.h)
+            find_library(WGT_ZSTD_LIBRARY zstd)
+            if(LIBLZMA_FOUND)
+                target_compile_definitions(${name} PRIVATE WGTSCAN_HAVE_LZMA)
+                target_link_libraries(${name} PRIVATE LibLZMA::LibLZMA)
+            endif()
+            if(ZLIB_FOUND)
+                target_compile_definitions(${name} PRIVATE WGTSCAN_HAVE_ZLIB)
+                target_link_libraries(${name} PRIVATE ZLIB::ZLIB)
+            endif()
+            if(WGT_ZSTD_INCLUDE_DIR AND WGT_ZSTD_LIBRARY)
+                target_compile_definitions(${name} PRIVATE WGTSCAN_HAVE_ZSTD)
+                target_include_directories(${name} PRIVATE ${WGT_ZSTD_INCLUDE_DIR})
+                target_link_libraries(${name} PRIVATE ${WGT_ZSTD_LIBRARY})
+            endif()
         endif()
-        if(WGT_ZSTD_INCLUDE_DIR AND WGT_ZSTD_LIBRARY)
-            target_compile_definitions(wgtscan PRIVATE WGTSCAN_HAVE_ZSTD)
-            target_include_directories(wgtscan PRIVATE ${WGT_ZSTD_INCLUDE_DIR})
-            target_link_libraries(wgtscan PRIVATE ${WGT_ZSTD_LIBRARY})
-        endif()
-    endif()
-    wgt_warnings(wgtscan)
+        wgt_warnings(${name})
+    endfunction()
+    wgtscan_program(wgtscan wgt_os_crypto)
 endif()
 
 # fuzz/fuzz_<name>.c for each name.
@@ -90,8 +117,9 @@ if(WGT_BUILD_TESTS)
                    tests/test_hash.c tests/test_der.c tests/test_pubkey.c
                    tests/test_x509.c tests/test_authenticode.c
                    tests/test_catalog.c tests/test_trust.c tests/test_crl.c
-                   tests/test_codesign.c tests/test_modsig.c)
-    target_link_libraries(wgt_tests PRIVATE wgt_crypto_soft) # brings wgt_core
+                   tests/test_codesign.c tests/test_modsig.c tests/test_compare.c
+                   tests/test_os_crypto.c)
+    target_link_libraries(wgt_tests PRIVATE wgt_crypto_soft wgt_crypto_check wgt_os_crypto)
     wgt_warnings(wgt_tests)
     add_test(NAME unit COMMAND wgt_tests)
     wgt_test_env(unit)
@@ -102,6 +130,41 @@ if(WGT_BUILD_TESTS)
         set_tests_properties(wgtscan_self PROPERTIES
             PASS_REGULAR_EXPRESSION "\"format\":\"(pe|elf|macho|macho-fat)\"")
         wgt_test_env(wgtscan_self)
+        add_test(NAME wgtscan_crypto_soft
+                 COMMAND wgtscan -s -T -C -P soft $<TARGET_FILE:wgtscan>)
+        wgt_test_env(wgtscan_crypto_soft)
+
+        # The alarms: a scanner whose operating system lies (exit status 3).
+        add_library(wgt_fake_os_crypto STATIC tests/fake_os_crypto.c)
+        target_include_directories(wgt_fake_os_crypto PUBLIC pal/include)
+        target_link_libraries(wgt_fake_os_crypto PUBLIC wgt_crypto_soft)
+        wgt_warnings(wgt_fake_os_crypto)
+        wgtscan_program(wgtscan_fake_os wgt_fake_os_crypto)
+        foreach(case "honest;;both;0" "hash;WGT_FAKE_LIE_HASH=1;both;3"
+                     "verify;WGT_FAKE_LIE_VERIFY=1;both;3"
+                     "selftest;WGT_FAKE_FAIL_SELFTEST=1;both;3"
+                     "selftest_os;WGT_FAKE_FAIL_SELFTEST=1;os;3")
+            list(GET case 0 name)
+            list(GET case 1 env)
+            list(GET case 2 mode)
+            list(GET case 3 code)
+            add_test(NAME wgtscan_fake_${name}
+                     COMMAND ${CMAKE_COMMAND} -DPROGRAM=$<TARGET_FILE:wgtscan_fake_os>
+                             -DENV=${env} -DMODE=${mode} -DCODE=${code}
+                             -DFILE=${CMAKE_SOURCE_DIR}/fuzz/corpus/authenticode
+                             -P ${CMAKE_SOURCE_DIR}/tests/fake_os_test.cmake)
+            wgt_test_env(wgtscan_fake_${name})
+        endforeach()
+        if(WIN32)
+            # Our crypto and CNG must agree; a conflict would exit with 3.
+            add_test(NAME wgtscan_crypto_both
+                     COMMAND wgtscan -s -C -P both $<TARGET_FILE:wgtscan>
+                             $ENV{SystemRoot}/System32/ntdll.dll)
+            set_tests_properties(wgtscan_crypto_both PROPERTIES
+                PASS_REGULAR_EXPRESSION "\"crypto_check\":{\"compared\":[1-9]"
+                FAIL_REGULAR_EXPRESSION "crypto_conflict;WARNING;FAILED")
+            wgt_test_env(wgtscan_crypto_both)
+        endif()
     endif()
 
     # Each fuzz target also builds as a plain replay tool on every compiler.
